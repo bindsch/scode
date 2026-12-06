@@ -23,6 +23,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   port and address, and name resolution, stay denied. scode runs no proxy
   and sets no environment variable.
 
+### Security
+
+- Development dependencies in `package-lock.json` are updated to versions
+  without the advisories `npm audit` reported for `cross-spawn`, `glob`, and
+  `minimatch`. scode ships none of them.
+
 ## [0.6.11] - 2026-11-26
 
 ### Fixed
