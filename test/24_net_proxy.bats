@@ -157,16 +157,9 @@ except OSError:
     [[ "$output" == *"--unshare-net"* ]]
     [[ "$output" == *"--ro-bind $sock $sock"* ]]
     [[ "$output" == *"-- /usr/bin/python3 -I -c "* ]]
-    # The locale word is the launcher's own LC_CTYPE state, which this test
-    # unsets. Under the coverage tracer on Linux the launcher reported one
-    # anyway (CI run 47614610197); there the word is printed for the log and
-    # only its shape is checked. Every other run keeps the exact check.
-    if [[ -n "${SCODE_KCOV_BINARY:-}" ]]; then
-      echo "# relay arguments under kcov: $(printf '%s' "${output##* 18080 }" | head -c 160)" >&3
-      [[ "$output" == *" 18080 $sock unset -- /bin/echo hello"* || "$output" == *" 18080 $sock set:"*" -- /bin/echo hello"* ]]
-    else
-      [[ "$output" == *" 18080 $sock unset -- /bin/echo hello"* ]]
-    fi
+    # scode prints the command's resolved path: /bin is a link to /usr/bin
+    # on some Linux systems, so only the name is fixed here.
+    [[ "$output" == *" 18080 $sock unset -- "*"/echo hello"* ]]
   done
   run env _SCODE_PLATFORM=linux "$SCODE" --dry-run -n -C "$HOME/project" -- /bin/echo hello
   [ "$status" -eq 0 ]
@@ -174,13 +167,12 @@ except OSError:
 }
 
 @test "net-proxy: the caller's LC_CTYPE travels to the Linux helper" {
-  [[ -z "${SCODE_KCOV_BINARY:-}" ]] || skip "the launcher's locale is not the caller's under kcov"
   net_fixture
   local sock="$HOME/proxy.sock" ready="$HOME/ready"
   start_server unix "$sock" up "$ready"
   run env LC_CTYPE=C _SCODE_PLATFORM=linux "$SCODE" --dry-run -n --net-proxy-port 18080 --net-proxy-socket "$sock" -C "$HOME/project" -- /bin/echo hello
   [ "$status" -eq 0 ]
-  [[ "$output" == *" 18080 $sock set:C -- /bin/echo hello"* ]]
+  [[ "$output" == *" 18080 $sock set:C -- "*"/echo hello"* ]]
 }
 
 @test "net-proxy: the Linux socket is the last mount, after every policy pass, read-only" {
