@@ -41,7 +41,7 @@ The commands run in a fail-fast subshell.
 ```sh
 (
   set -eu
-  RELEASE_TAG="v0.6.11"
+  RELEASE_TAG="v0.7.0"
   git clone --filter=blob:none --branch "$RELEASE_TAG" https://github.com/bindsch/scode.git
   cd scode
   release_commit="$(git rev-parse "$RELEASE_TAG^{commit}")"
@@ -72,13 +72,17 @@ instead of `make install`; it installs the same artifacts:
 ```sh
 (
   set -eu
-  git diff --exit-code HEAD -- scode lib/no-sandbox.js lib/strict-teardown.py LICENSE examples
+  git diff --exit-code HEAD -- scode lib LICENSE examples
   install -d "$HOME/.local/bin" "$HOME/.local/lib/scode" "$HOME/.local/share/scode/examples"
   install -m 755 scode "$HOME/.local/bin/scode"
   install -m 644 lib/no-sandbox.js "$HOME/.local/lib/scode/no-sandbox.js"
   # Releases with macOS strict teardown also ship this helper.
   if test -f lib/strict-teardown.py; then
     install -m 644 lib/strict-teardown.py "$HOME/.local/lib/scode/strict-teardown.py"
+  fi
+  # Releases from 0.7.0 also ship the Linux relay for --net-proxy-port.
+  if test -f lib/net-relay.py; then
+    install -m 644 lib/net-relay.py "$HOME/.local/lib/scode/net-relay.py"
   fi
   install -m 644 LICENSE "$HOME/.local/share/scode/LICENSE"
   install -m 644 examples/sandbox.yaml examples/sandbox-strict.yaml \

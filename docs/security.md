@@ -15,6 +15,7 @@ connections, and open streams are the relevant authority.
 | No authorization session from the sandbox (the dialog for a missing default keychain cannot be requested) and the login keychain directories closed | Every macOS run without an applied login-store grant and a resolvable login keychain |
 | Read-only project | `--ro`, config `fs_mode: ro`, or untrusted preset |
 | IP network restriction | `--no-net`, config `net: off`, or untrusted preset |
+| One loopback port with the network off | `--net-proxy-port` (0.7.0+); the listener behind the port decides what it reaches |
 | Fixed engine lookup and closed nonstandard inherited descriptors | All launched runs |
 
 Default mode exposes harness state and ambient environment credentials unless

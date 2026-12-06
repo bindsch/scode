@@ -15,6 +15,8 @@ harness-specific state access, not a requirement to use a known harness.
 | `-h`, `--help` | Print help and exit |
 | `-V`, `--version` | Print the launcher version and exit |
 | `-n`, `--no-net` | Disable IP networking; see socket limits in [policy](policy.md) |
+| `--net-proxy-port PORT` | 0.7.0+, with the network off: leave loopback TCP port PORT (1024 to 65535) reachable and nothing else. macOS: the host's port. Linux: a relay inside the sandbox forwards the port to `--net-proxy-socket`. See [policy](policy.md#one-proxy-port-without-network) |
+| `--net-proxy-socket PATH` | 0.7.0+, Linux only, required with `--net-proxy-port`: the existing Unix socket the port relays to |
 | `-C DIR`, `--cwd DIR` | Select project and working directory; default invoking directory |
 | `--ro` / `--rw` | Project read-only / read-write; default read-write |
 | `--block PATH` | Add a file or directory block |

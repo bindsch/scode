@@ -282,6 +282,54 @@ carry data or authority. A Docker socket grant, for example, gives access to
 the service behind that socket. Read-only project access does not make the
 entire sandbox read-only.
 
+## One proxy port without network
+
+Since 0.7.0, `--net-proxy-port PORT` keeps one path out of a sandbox whose
+network is off. It is meant for a caller that runs a filtering proxy outside
+the sandbox and points the sandboxed command at `http://127.0.0.1:PORT`.
+scode opens the port; it does not run or configure a proxy and sets no
+environment variable. What the port reaches is decided by whatever listens
+behind it.
+
+- The option requires the resolved network mode to be off (`--no-net`,
+  config `net: off`, or the untrusted preset). With the network on it is
+  refused, so it never widens a sandbox.
+- PORT is 1024 to 65535.
+- macOS: the profile adds one rule,
+  `(allow network-outbound (remote tcp "localhost:PORT"))`: after the
+  network deny in the default profile, and as the only network rule under
+  the strict profile's deny-default. The sandboxed
+  command reaches that port of the host's loopback. Every other port, every
+  other address, name resolution, and listening stay denied. Any local
+  process can reach the same port, as it can any loopback listener.
+- Linux: the network namespace has its own loopback and cannot reach the
+  host's. `--net-proxy-socket PATH` is required and names an existing Unix
+  socket by absolute path. scode resolves links in the path, requires the
+  socket to be owned by the invoking user, binds it read-only into the sandbox, and
+  starts `lib/net-relay.py` inside it with `/usr/bin/python3`: the helper
+  listens on `127.0.0.1:PORT` in the namespace, forwards each connection to
+  the socket, and then executes the command under the same PID with the
+  caller's environment. The command runs only after the relay reported
+  that it is serving; a relay that cannot start ends the launch with
+  status 125. The relay is a detached process inside the sandbox's PID
+  namespace and ends with it. Without `/usr/bin/python3` or the helper the
+  launch is refused. Naming the socket is an explicit grant: it is the last
+  mount, after every policy pass, so it is reachable even under a `--block`
+  or a read-only parent that covers its path. scode checks the socket once and bubblewrap resolves the
+  path again when it mounts it, so keep the socket where no sandboxed
+  command can replace it. The socket is bound read-only, which still
+  allows connecting and stops the sandbox from changing its mode. An error
+  the relay itself sees on a connection is passed to the sandboxed command
+  as a TCP reset. A Unix socket has no reset in either direction: toward
+  the caller's socket an error is an ordinary close, and a listener that
+  dies mid-reply reaches the sandboxed command as a clean end of stream.
+  The protocol spoken through the port must not treat end of stream as the
+  end of a message; an HTTP proxy request and a TLS stream do not.
+- macOS refuses `--net-proxy-socket`.
+
+The sandboxed command can send anything through the port that the listener
+accepts. A proxy that allows a host allows every use of that host.
+
 ## macOS strict descendant teardown
 
 Seatbelt has no session lifetime boundary. In strict mode, scode adds a

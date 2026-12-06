@@ -7,6 +7,22 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-05
+
+### Added
+
+- `--net-proxy-port PORT` leaves one loopback TCP port reachable in a sandbox
+  whose network is off, for a caller that runs a filtering proxy outside the
+  sandbox. The option is refused while the network is on. macOS adds one
+  profile rule for that port of the host's loopback. Linux needs
+  `--net-proxy-socket PATH` as well: scode binds that Unix socket into the
+  sandbox and a new helper, `lib/net-relay.py`, relays the port to it from
+  inside the network namespace before it executes the command. The socket
+  must be owned by the invoking user, and the command does not run when the
+  relay cannot start. Every other
+  port and address, and name resolution, stay denied. scode runs no proxy
+  and sets no environment variable.
+
 ## [0.6.11] - 2026-11-26
 
 ### Fixed

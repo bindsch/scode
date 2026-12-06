@@ -49,7 +49,7 @@ fi
 readonly ACCOUNT_HOME
 
 readonly PROGRAM_NAME="scode"
-readonly PROGRAM_VERSION="0.6.11"
+readonly PROGRAM_VERSION="0.7.0"
 readonly DARWIN_STRICT_SYSTEM_PATHS=(/usr /opt /System /Library /private/var/db
   /private/var/run /private/var/select /private/etc /dev /bin /sbin /etc)
 readonly LINUX_SYSTEM_PATHS=(/usr /opt /lib /lib64 /bin /sbin /etc)
@@ -730,6 +730,11 @@ Options:
   -h, --help          Show this help and exit
   -V, --version       Show version and exit
   -n, --no-net        Disable network access inside the sandbox
+  --net-proxy-port PORT
+                      With network off: leave loopback TCP port PORT reachable
+                      (macOS: the host's port; Linux: relayed to --net-proxy-socket)
+  --net-proxy-socket PATH
+                      Linux, with --net-proxy-port: the Unix socket the port relays to
   -C, --cwd DIR       Project/working directory (default: $PWD; singleton)
   --ro                Mount project directory read-only
   --rw                Mount project directory read-write (default)
@@ -3681,6 +3686,12 @@ EOF
 ; Network disabled
 (deny network*)
 EOF
+    if [[ -n "$_scode_net_proxy_port" ]]; then
+      cat <<EOF
+; --net-proxy-port: one loopback port stays reachable
+(allow network-outbound (remote tcp "localhost:${_scode_net_proxy_port}"))
+EOF
+    fi
   fi
 
   # Privilege escalation prevention
@@ -3936,6 +3947,12 @@ EOF
 
 ; Network access
 (allow network*)
+EOF
+  elif [[ -n "$_scode_net_proxy_port" ]]; then
+    cat <<EOF
+
+; --net-proxy-port: one loopback port stays reachable
+(allow network-outbound (remote tcp "localhost:${_scode_net_proxy_port}"))
 EOF
   fi
 
@@ -4509,6 +4526,12 @@ build_strict_bwrap_args() {
 # -------- Defaults --------
 
 NET_MODE="${SCODE_NET:-on}"
+# Unset first: an inherited export of one of these names would otherwise
+# reach the sandboxed command with scode's value.
+unset _scode_net_proxy_port _scode_net_proxy_socket _scode_net_relay_source _scode_lc_ctype
+_scode_net_proxy_port=""
+_scode_net_proxy_socket=""
+_scode_net_relay_source=""
 FS_MODE="${SCODE_FS_MODE:-rw}"
 
 # Internal paths must never be inherited from the caller. In particular, the
@@ -4994,6 +5017,27 @@ while [[ $# -gt 0 ]]; do
       NET_MODE="off"
       CLI_NET=1
       shift
+      ;;
+    --net-proxy-port)
+      if [[ $# -lt 2 ]]; then
+        error "missing argument for $1"
+        exit 1
+      fi
+      if [[ ! "$2" =~ ^[1-9][0-9]{3,4}$ ]] || (( $2 < 1024 || $2 > 65535 )); then
+        error "--net-proxy-port expects a port from 1024 to 65535, got '$2'"
+        exit 1
+      fi
+      _scode_net_proxy_port="$2"
+      shift 2
+      ;;
+    --net-proxy-socket)
+      if [[ $# -lt 2 ]]; then
+        error "missing argument for $1"
+        exit 1
+      fi
+      validate_path "$2"
+      _scode_net_proxy_socket="$2"
+      shift 2
       ;;
     --strict)
       STRICT=1
@@ -6652,6 +6696,59 @@ if [[ -f "${SCODE_DIR}/lib/no-sandbox.js" ]]; then
 elif [[ -f "${SCODE_DIR}/../lib/scode/no-sandbox.js" ]]; then
   SCODE_LIB_DIR="$(cd "${SCODE_DIR}/../lib/scode" && pwd)"
 fi
+# --net-proxy-port leaves one loopback port open in a sandbox without
+# network. It never widens a sandbox that has network, so it requires the
+# resolved network mode to be off. macOS: the profile allows outbound TCP to
+# that port of the host's loopback. Linux: the network namespace has its own
+# loopback, so lib/net-relay.py listens on the port inside the sandbox and
+# forwards to the caller's Unix socket, which is bound into the sandbox.
+if [[ -n "$_scode_net_proxy_port" || -n "$_scode_net_proxy_socket" ]]; then
+  if [[ "$NET_MODE" == "on" ]]; then
+    error "--net-proxy-port and --net-proxy-socket require the network to be off (--no-net)"
+    exit 1
+  fi
+  if [[ -z "$_scode_net_proxy_port" ]]; then
+    error "--net-proxy-socket requires --net-proxy-port"
+    exit 1
+  fi
+  if [[ "$PLATFORM" == "linux" ]]; then
+    if [[ -z "$_scode_net_proxy_socket" ]]; then
+      error "--net-proxy-port requires --net-proxy-socket on Linux: the sandbox's network namespace cannot reach the host's loopback"
+      exit 1
+    fi
+    if [[ "$_scode_net_proxy_socket" != /* || ! -S "$_scode_net_proxy_socket" ]]; then
+      error "--net-proxy-socket expects the absolute path of an existing Unix socket: ${_scode_net_proxy_socket}"
+      exit 1
+    fi
+    # Bind the socket itself, not a name a link could redirect to another
+    # service's socket, and only one this user owns.
+    _scode_net_proxy_socket="$(_realpath "$_scode_net_proxy_socket")"
+    if [[ ! -S "$_scode_net_proxy_socket" || ! -O "$_scode_net_proxy_socket" ]]; then
+      error "--net-proxy-socket must resolve to a Unix socket owned by the invoking user: ${_scode_net_proxy_socket}"
+      exit 1
+    fi
+    # A Unix socket address holds 107 bytes on Linux. The resolved path can
+    # be longer than the name the caller connected through; the relay could
+    # then not connect, and would say so only by failing every connection.
+    if [[ "$(LC_ALL=C; printf '%s' "${#_scode_net_proxy_socket}")" -gt 107 ]]; then
+      error "--net-proxy-socket resolves to a path longer than a Unix socket address allows (107 bytes): ${_scode_net_proxy_socket}"
+      exit 1
+    fi
+    if [[ ! -x /usr/bin/python3 || -z "${SCODE_LIB_DIR}" || ! -f "${SCODE_LIB_DIR}/net-relay.py" ]]; then
+      error "--net-proxy-port needs /usr/bin/python3 and scode's net-relay.py helper on Linux"
+      exit 1
+    fi
+    _scode_net_relay_source="$(cat "${SCODE_LIB_DIR}/net-relay.py" 2>/dev/null)" || _scode_net_relay_source=""
+    if [[ -z "$_scode_net_relay_source" ]]; then
+      error "--net-proxy-port cannot read scode's net-relay.py helper: ${SCODE_LIB_DIR}/net-relay.py"
+      exit 1
+    fi
+  elif [[ -n "$_scode_net_proxy_socket" ]]; then
+    error "--net-proxy-socket is Linux-only: on macOS the sandbox reaches the host's loopback port directly"
+    exit 1
+  fi
+fi
+
 if [[ -n "${SCODE_LIB_DIR}" && -f "${SCODE_LIB_DIR}/no-sandbox.js" ]]; then
   SCODE_NO_SANDBOX_JS="${SCODE_LIB_DIR}/no-sandbox.js"
   validate_path "$SCODE_NO_SANDBOX_JS"
@@ -6933,6 +7030,27 @@ elif [[ "$PLATFORM" == "linux" ]]; then
 
   # Later binds must not reopen the privilege-command masks.
   append_bwrap_privilege_masks
+
+  # --net-proxy-port: the relay starts inside the sandbox, then executes the
+  # command under the same PID. The helper's source travels in argv, so no
+  # file of scode has to be readable inside the sandbox.
+  # The proxy socket is an explicit grant and the last mount: every policy
+  # pass above (final policy, read-only policy, privilege masks) would
+  # otherwise be able to hide it, and the relay would report ready with no
+  # way out. Read-only: connecting needs no write access to the mount, and
+  # a writable bind would let the sandbox change the socket's mode on the
+  # host.
+  if [[ -n "$_scode_net_proxy_socket" ]]; then
+    BWRAP_ARGS+=(--ro-bind "$_scode_net_proxy_socket" "$_scode_net_proxy_socket")
+  fi
+
+  # The interpreter rewrites a C locale to LC_CTYPE=C.UTF-8 at startup
+  # (PEP 538); the helper gets the caller's LC_CTYPE state and restores it
+  # before it executes the command.
+  if [[ -n "$_scode_net_relay_source" ]]; then
+    if [[ -n "${LC_CTYPE+1}" ]]; then _scode_lc_ctype="set:${LC_CTYPE}"; else _scode_lc_ctype="unset"; fi
+    COMMAND=(/usr/bin/python3 -I -c "$_scode_net_relay_source" "$_scode_net_proxy_port" "$_scode_net_proxy_socket" "$_scode_lc_ctype" -- "${COMMAND[@]}")
+  fi
 
   if [[ "${DRY_RUN}" -eq 1 ]]; then
     printf 'bwrap'
