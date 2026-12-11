@@ -84,6 +84,7 @@ def signal_errors():
         with patch.object(helper, 'Darwin', return_value=api), \
                 patch.object(helper.sys, 'argv', ['helper', 'cleanup', '/unused']), \
                 patch.object(helper.time, 'monotonic', side_effect=itertools.count()), \
+                patch.object(helper, 'SWEEP_SECONDS', 10 ** 6), \
                 patch.object(helper.time, 'sleep'), contextlib.redirect_stderr(warning):
             result = helper.main()
         for pid in (123, 789):
@@ -101,5 +102,182 @@ def signal_errors():
     print('signal errors: TERM and KILL failures isolated; other member killed; PID and errno warned')
 
 
+def scan_cost():
+    helper = load('helper', Path(__file__).parent.parent / 'lib/strict-teardown.py')
+    # A process outside the sandbox costs one check and no identity lookup;
+    # only a refused process gets the two-file fingerprint and both tokens.
+    api = helper.Darwin.__new__(helper.Darwin)
+    member = helper.AuditToken()
+    member[5], member[7] = 30, 7
+    api.pids = Mock(return_value=[10, 20, 30])
+    api.denied = Mock(side_effect=lambda pid, directory: pid in (20, 30))
+    api.fingerprint = Mock(side_effect=lambda pid, directory: (1, 0) if pid == 30 else (1, 1))
+    api.token = Mock(return_value=member)
+    found = list(api.members(Path('/unused')))
+    assert [token[5] for token in found] == [30], found
+    assert [call.args[0] for call in api.denied.call_args_list] == [10, 20, 30]
+    assert [call.args[0] for call in api.fingerprint.call_args_list] == [20, 30]
+    assert [call.args[0] for call in api.token.call_args_list] == [20, 30, 30]
+    # Process 20 is in another sandbox: three checks and one identity lookup.
+    # The listing covers every process: a member that changed its real user
+    # must still be found, so that the sweep reports it.
+    api = helper.Darwin.__new__(helper.Darwin)
+    api.proc = Mock()
+    api.proc.proc_listpids.side_effect = [40, 0]
+    try:
+        api.pids()
+    except RuntimeError as exc:
+        assert str(exc) == 'cannot enumerate processes'
+    kinds = {call.args[:2] for call in api.proc.proc_listpids.call_args_list}
+    assert kinds == {(helper.PROC_ALL_PIDS, 0)}, kinds
+    print('scan cost: one check per outside process; identity only for refused ones; every user listed')
+
+
+def other_user():
+    helper = load('helper', Path(__file__).parent.parent / 'lib/strict-teardown.py')
+    # A member under another real user: found by the scan, refuses both
+    # signals with EPERM, and the sweep says so and that members remain.
+    foreign = helper.AuditToken()
+    foreign[5], foreign[7] = 4242, 3
+    api = helper.Darwin.__new__(helper.Darwin)
+    api.proc = Mock()
+    api.proc.proc_signal_with_audittoken.return_value = errno.EPERM
+    api.fingerprint = Mock(return_value=(0, 0))
+    api.pids = Mock(return_value=[1, 4242])
+    api.denied = Mock(side_effect=lambda pid, directory: pid == 4242)
+    api.token = Mock(return_value=foreign)
+    real_fingerprint = {4242: (1, 0)}
+    api.fingerprint = Mock(side_effect=lambda pid, directory: real_fingerprint.get(pid, (0, 0)))
+    warning = io.StringIO()
+    with patch.object(helper, 'Darwin', return_value=api), \
+            patch.object(helper.sys, 'argv', ['helper', 'cleanup', '/unused']), \
+            patch.object(helper.time, 'monotonic', side_effect=itertools.count()), \
+            patch.object(helper, 'SWEEP_SECONDS', 10 ** 6), \
+            patch.object(helper.time, 'sleep'), contextlib.redirect_stderr(warning):
+        result = helper.main()
+    message = warning.getvalue()
+    assert result == 1
+    assert 'PID 4242 generation 3' in message and 'EPERM' in message, message
+    assert 'sandbox members remain after SIGKILL' in message, message
+    assert 'detached descendants may survive' in message, message
+    print('other user: a member that cannot be signaled is found and reported')
+
+
+class Clock:
+    """A settable clock standing in for time.monotonic."""
+
+    def __init__(self):
+        self.now = 0.0
+
+    def __call__(self):
+        return self.now
+
+
+def quiet_api(helper, members):
+    api = helper.Darwin.__new__(helper.Darwin)
+    api.proc = Mock()
+    api.proc.proc_signal_with_audittoken.return_value = 0
+    api.fingerprint = Mock(return_value=(0, 0))
+    api.members = Mock(side_effect=members)
+    return api
+
+
+def signals(api):
+    return [(call.args[0]._obj[5], call.args[1])
+            for call in api.proc.proc_signal_with_audittoken.call_args_list]
+
+
+def token(helper, pid, generation):
+    result = helper.AuditToken()
+    result[5], result[7] = pid, generation
+    return result
+
+
+def sweep_deadline():
+    helper = load('helper', Path(__file__).parent.parent / 'lib/strict-teardown.py')
+    kill, term = helper.signal.SIGKILL, helper.signal.SIGTERM
+    # A clean run: the first pass finds nobody, the verification pass confirms it.
+    api = quiet_api(helper, lambda directory: iter(()))
+    helper.cleanup(api, Path('/unused'))
+    assert api.members.call_count == 2, api.members.call_count
+    assert signals(api) == []
+
+    # The limit passes in the middle of a pass. The pass is not cut short:
+    # every member it finds is killed, the ones found earlier included, and
+    # the sweep reports that it is incomplete.
+    clock = Clock()
+    first, second, third = token(helper, 11, 1), token(helper, 22, 2), token(helper, 33, 3)
+
+    forked = token(helper, 44, 4)
+
+    def slow_pass(directory):
+        # Pass 1 runs past the limit. Member 33 forked 44 after the listing,
+        # so only pass 2 sees 44. Pass 3, the verification, finds nobody.
+        if api.members.call_count == 1:
+            yield first
+            clock.now = helper.SWEEP_SECONDS + 1
+            yield second
+            yield third
+        elif api.members.call_count == 2:
+            yield forked
+
+    api = quiet_api(helper, slow_pass)
+    warning = io.StringIO()
+    with patch.object(helper, 'Darwin', return_value=api), \
+            patch.object(helper.sys, 'argv', ['helper', 'cleanup', '/unused']), \
+            patch.object(helper.time, 'monotonic', clock), \
+            patch.object(helper.time, 'sleep'), contextlib.redirect_stderr(warning):
+        result = helper.main()
+    assert result == 1
+    assert signals(api) == [(11, term), (22, kill), (33, kill), (11, kill), (44, kill)], signals(api)
+    assert api.members.call_count == 3
+    assert 'members remain' not in warning.getvalue(), warning.getvalue()
+    message = warning.getvalue()
+    assert 'passed its limit' in message and 'the sweep is incomplete' in message, message
+    assert 'detached descendants may survive' in message, message
+    assert 'Traceback' not in message, message
+    print('sweep limit: clean run is two passes; an overdue pass kills every member it finds, a later fork too, and warns')
+
+
+def final_scan():
+    helper = load('helper', Path(__file__).parent.parent / 'lib/strict-teardown.py')
+    # A member forks and exits between the listing and its own check: the
+    # pass finds nobody, yet the child is alive. The verification pass must
+    # run anyway, kill the child, and report that members remained.
+    child = token(helper, 77, 4)
+    passes = iter([[], [child]])
+    api = quiet_api(helper, lambda directory: iter(next(passes)))
+    try:
+        helper.cleanup(api, Path('/unused'))
+    except RuntimeError as exc:
+        assert 'sandbox members remain after SIGKILL' in str(exc), str(exc)
+    else:
+        raise AssertionError('a member missed by the first pass went unreported')
+    assert api.members.call_count == 2
+    assert signals(api) == [(77, helper.signal.SIGKILL)], signals(api)
+    # The verification pass itself runs past the limit and finds a member:
+    # the report names both the member and the limit.
+    clock = Clock()
+
+    def late_and_slow(directory):
+        if api.members.call_count == 2:
+            clock.now = helper.SWEEP_SECONDS + 1
+            yield child
+
+    api = quiet_api(helper, late_and_slow)
+    with patch.object(helper.time, 'monotonic', clock), patch.object(helper.time, 'sleep'):
+        try:
+            helper.cleanup(api, Path('/unused'))
+        except RuntimeError as exc:
+            message = str(exc)
+        else:
+            raise AssertionError('an overdue verification pass with a member reported success')
+    assert 'sandbox members remain after SIGKILL' in message, message
+    assert 'passed its limit' in message and 'the sweep is incomplete' in message, message
+    print('final scan: a pass that found nobody is verified; a late member is killed and reported')
+
+
 if __name__ == '__main__':
-    {'pidfile': pidfile, 'probe': probe, 'signal-errors': signal_errors}[sys.argv[1]]()
+    {'pidfile': pidfile, 'probe': probe, 'signal-errors': signal_errors,
+     'scan-cost': scan_cost, 'sweep-deadline': sweep_deadline, 'other-user': other_user,
+     'final-scan': final_scan}[sys.argv[1]]()

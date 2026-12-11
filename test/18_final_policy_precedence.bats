@@ -216,3 +216,33 @@ render_private_temp_profile() {
     done
   done
 }
+
+# Reported on 2026-12-09 as a Linux defect ("--allow inside a read-only
+# project stays read-only"). It is the documented final project rule, and
+# macOS behaves the same: the allow keeps the directory readable, not writable.
+@test "runtime: an allow inside a read-only project stays readable and read-only" {
+  if [[ "$(uname -s)" == Linux ]]; then require_linux_bwrap; else require_runtime_sandbox; fi
+  setup_final_policy_home
+  mkdir -p "$FHOME/project/state"
+  printf 'state-fixture\n' > "$FHOME/project/state/existing"
+  local mode
+  for mode in '' --strict; do
+    HOME="$FHOME" run "$SCODE" ${mode:+"$mode"} --ro --no-net \
+      -C "$FHOME/project" --allow "$FHOME/project/state" -- \
+      /bin/sh -c '
+        cat state/existing || exit 11
+        (mkdir state/created) 2>/dev/null && exit 12
+        (echo changed > state/existing) 2>/dev/null && exit 13
+        exit 0
+      '
+    echo "$output"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *state-fixture* ]]
+    [ ! -e "$FHOME/project/state/created" ]
+    # The same allow is writable when the project is.
+    HOME="$FHOME" run "$SCODE" ${mode:+"$mode"} --rw --no-net \
+      -C "$FHOME/project" --allow "$FHOME/project/state" -- /bin/mkdir state/created
+    [ "$status" -eq 0 ]
+    rmdir "$FHOME/project/state/created"
+  done
+}

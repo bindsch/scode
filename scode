@@ -49,7 +49,7 @@ fi
 readonly ACCOUNT_HOME
 
 readonly PROGRAM_NAME="scode"
-readonly PROGRAM_VERSION="0.7.0"
+readonly PROGRAM_VERSION="0.7.1"
 readonly DARWIN_STRICT_SYSTEM_PATHS=(/usr /opt /System /Library /private/var/db
   /private/var/run /private/var/select /private/etc /dev /bin /sbin /etc)
 readonly LINUX_SYSTEM_PATHS=(/usr /opt /lib /lib64 /bin /sbin /etc)
@@ -3678,6 +3678,12 @@ generate_profile() {
 ; Allow everything by default, then deny specific things
 (allow default)
 
+; No input injection. On the macOS release checked (27.2) hid-control governs
+; TIOCSTI, which would let the command type into the launch terminal and have
+; the parent shell run it after the sandbox exits. Terminal modes, window size,
+; and process-group requests are a separate operation and stay allowed.
+(deny hid-control)
+
 ; Network
 EOF
 
@@ -3857,11 +3863,149 @@ emit_strict_ancestor_metadata() {
   done
 }
 # SCODE_COVERAGE_EXCLUDE_END
-# These profile-emission functions remain excluded from kcov measurement.
-# Both platforms collect coverage; macOS profile and runtime tests exercise
-# this block, but its lines do not contribute to the reported percentage.
+# The strict-profile emission functions and the launch-time terminal
+# detection they depend on (run from the main shell before the profile is
+# generated) remain excluded from kcov measurement. Both platforms collect
+# coverage; macOS profile and runtime tests exercise this block, but its
+# lines do not contribute to the reported percentage.
 # SCODE_COVERAGE_EXCLUDE_START
 # Generate macOS sandbox profile (strict mode: deny default, allow specific)
+# Terminal devices the launch holds as stdin, stdout, or stderr, with the
+# access each is held with. Computed once in the main shell: the profile is
+# generated inside a command substitution, whose stdout is a pipe.
+#
+# A descriptor opened through /dev/tty reports that name; it is the
+# controlling terminal, so it is resolved to that terminal's device. /dev/tty
+# itself is added only when the controlling terminal is one of the devices
+# held, with the same access: otherwise the name would grant a terminal the
+# launch has no descriptor for.
+#
+# STRICT_TTY_READ and STRICT_TTY_WRITE are parallel to STRICT_TTY_DEVICES
+# (0 or 1): a device is readable or writable by path only when some
+# descriptor of the launch holds it open that way. A launch whose only
+# terminal descriptor is a read-only stdin can then not reopen the terminal
+# and write to it past a redirected stdout.
+STRICT_TTY_DEVICES=()
+STRICT_TTY_READ=()
+STRICT_TTY_WRITE=()
+
+# Device names accepted for a terminal: pseudo-terminals (ttys003, ttyp0),
+# the console, and serial lines (tty.usbserial-X, cu.usbmodem1). Letters,
+# digits, dot, underscore, and hyphen only, so the name needs no quoting
+# beyond sbpl_escape and cannot leave /dev. /dev/tty alone is not a device
+# name here; it is resolved first.
+strict_tty_name_ok() {
+  local shape='^/dev/(console|tty[A-Za-z0-9._-]+|cu\.[A-Za-z0-9._-]+)$'
+  [[ "$1" =~ $shape ]]
+}
+
+# Set _tty_read and _tty_write to whether descriptor $1 is open for reading
+# and for writing. Opening /dev/fd/N duplicates the descriptor and fails when
+# the requested access exceeds the one it was opened with; nothing is written.
+# The descriptor is first duplicated to 3: the probes silence their own error
+# message through descriptor 2, so descriptor 2 itself could not be probed in
+# place.
+strict_tty_fd_mode() {
+  _tty_read=0
+  _tty_write=0
+  {
+    if { :; } 2>/dev/null 4<"/dev/fd/3"; then _tty_read=1; fi
+    if { :; } 2>/dev/null 4>>"/dev/fd/3"; then _tty_write=1; fi
+  } 3<&"$1"
+  return 0
+}
+
+# The controlling terminal's device name, or nothing when it is unknown.
+strict_tty_controlling_name() {
+  local name
+  name="$(/bin/ps -o tty= -p "$$" 2>/dev/null)" || name=""
+  name="/dev/${name//[[:space:]]/}"
+  if strict_tty_name_ok "$name" && [[ -c "$name" ]]; then printf '%s\n' "$name"; fi
+  return 0
+}
+
+# Arguments: the descriptors the command will receive from the launch. With
+# --log the command's descriptor 2 is scode's pipe, not the caller's stderr,
+# so the caller leaves 2 out: a terminal the command does not hold must not
+# be granted, or the command could write to it past the log.
+detect_strict_tty_devices() {
+  STRICT_TTY_DEVICES=()
+  STRICT_TTY_READ=()
+  STRICT_TTY_WRITE=()
+  local fd name i at controlling="" asked=0 _tty_read _tty_write
+  local via_tty=0 via_read=0 via_write=0
+  for fd in "$@"; do
+    [[ -t "$fd" ]] || continue
+    if [[ "$asked" -eq 0 ]]; then
+      asked=1
+      controlling="$(strict_tty_controlling_name)"
+    fi
+    # The substitution replaces descriptor 1 with its pipe, so the descriptor
+    # under test is first duplicated to 3 for the length of this command.
+    { name="$(/usr/bin/tty <&3 2>/dev/null)" || name=""; } 3<&"$fd"
+    if [[ "$name" == /dev/tty ]]; then
+      # Opened through /dev/tty: the launch holds its controlling terminal
+      # whatever that terminal's device is called.
+      strict_tty_fd_mode "$fd"
+      via_tty=1
+      [[ "$_tty_read" -eq 0 ]] || via_read=1
+      [[ "$_tty_write" -eq 0 ]] || via_write=1
+      name="$controlling"
+    fi
+    strict_tty_name_ok "$name" || continue
+    strict_tty_fd_mode "$fd"
+    at=-1
+    for i in ${STRICT_TTY_DEVICES[@]+"${!STRICT_TTY_DEVICES[@]}"}; do
+      if [[ "${STRICT_TTY_DEVICES[$i]}" == "$name" ]]; then at="$i"; break; fi
+    done
+    if [[ "$at" -lt 0 ]]; then
+      at="${#STRICT_TTY_DEVICES[@]}"
+      STRICT_TTY_DEVICES+=("$name")
+      STRICT_TTY_READ+=(0)
+      STRICT_TTY_WRITE+=(0)
+    fi
+    [[ "$_tty_read" -eq 0 ]] || STRICT_TTY_READ[at]=1
+    [[ "$_tty_write" -eq 0 ]] || STRICT_TTY_WRITE[at]=1
+  done
+  for i in ${STRICT_TTY_DEVICES[@]+"${!STRICT_TTY_DEVICES[@]}"}; do
+    if [[ -n "$controlling" && "${STRICT_TTY_DEVICES[$i]}" == "$controlling" ]]; then
+      STRICT_TTY_DEVICES+=("/dev/tty")
+      STRICT_TTY_READ+=("${STRICT_TTY_READ[$i]}")
+      STRICT_TTY_WRITE+=("${STRICT_TTY_WRITE[$i]}")
+      return 0
+    fi
+  done
+  # The controlling terminal's device is unknown, but a descriptor opened
+  # through /dev/tty holds it: grant that name alone, with that access.
+  if [[ "$via_tty" -eq 1 ]]; then
+    STRICT_TTY_DEVICES+=("/dev/tty")
+    STRICT_TTY_READ+=("$via_read")
+    STRICT_TTY_WRITE+=("$via_write")
+  fi
+  return 0
+}
+
+# Print one (allow OPERATION (literal ...) ...) rule over the terminal devices
+# whose flag in the named parallel array is 1; "all" selects every device.
+emit_strict_tty_rule() {
+  local operation="$1" which="$2" i flag printed=0
+  for i in "${!STRICT_TTY_DEVICES[@]}"; do
+    case "$which" in
+      read) flag="${STRICT_TTY_READ[$i]}" ;;
+      write) flag="${STRICT_TTY_WRITE[$i]}" ;;
+      *) flag=1 ;;
+    esac
+    [[ "$flag" -eq 1 ]] || continue
+    if [[ "$printed" -eq 0 ]]; then
+      printf '(allow %s\n' "$operation"
+      printed=1
+    fi
+    printf '  (literal "%s")\n' "$(sbpl_escape "${STRICT_TTY_DEVICES[$i]}")"
+  done
+  if [[ "$printed" -eq 1 ]]; then echo ")"; fi
+  return 0
+}
+
 generate_strict_profile() {
   local project_dir="$1"
   local fs_mode="$2"
@@ -3940,6 +4084,29 @@ EOF
 )
 EOF
   fi
+
+  # The launch's own terminal. Deny-default refuses every terminal control
+  # request (termios, window size, foreground process group), so no
+  # full-screen program could leave cooked mode: `stty raw` failed with
+  # "TIOCGETD: Operation not permitted". The rule names only the devices
+  # this launch already holds as stdin, stdout, or stderr, plus /dev/tty
+  # when that is one of them. Reading and writing by path follow the access
+  # the launch's own descriptors have, so reopening the device adds nothing
+  # a process with those descriptors lacks. Pushing input into the terminal
+  # (TIOCSTI) is a different operation, hid-control, on the macOS release
+  # checked (27.2): deny-default already refuses it, and every strict
+  # profile, with or without a terminal, denies it again by name.
+  if [[ ${STRICT_TTY_DEVICES[0]+_} ]]; then
+    echo ""
+    echo "; The launch's own terminal (control requests; access as held)"
+    emit_strict_tty_rule file-ioctl all
+    emit_strict_tty_rule 'file-read*' read
+    emit_strict_tty_rule file-write-data write
+  else
+    echo ""
+  fi
+  echo "; No input injection"
+  echo "(deny hid-control)"
 
   # Network
   if [[ "$net_mode" == "on" ]]; then
@@ -6865,6 +7032,11 @@ fi
 if [[ "$PLATFORM" == "darwin" ]]; then
   # macOS: sandbox-exec
   if [[ "${STRICT}" -eq 1 ]]; then
+    if [[ -n "${LOG_FILE}" ]]; then
+      detect_strict_tty_devices 0 1
+    else
+      detect_strict_tty_devices 0 1 2
+    fi
     PROFILE=$(generate_strict_profile "${PROJECT_DIR}" "${FS_MODE}" "${NET_MODE}" ${ALL_BLOCKED[@]+"${ALL_BLOCKED[@]}"})
   else
     PROFILE=$(generate_profile "${PROJECT_DIR}" "${FS_MODE}" "${NET_MODE}" ${ALL_BLOCKED[@]+"${ALL_BLOCKED[@]}"})

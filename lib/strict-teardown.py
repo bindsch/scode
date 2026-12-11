@@ -20,6 +20,18 @@ SANDBOX_FILTER_PATH = 1
 TERM_SECONDS = 1.0
 KILL_SECONDS = 1.0
 SCAN_SECONDS = 0.05
+# One sweep (TERM grace, KILL grace, and the scans in between) should not
+# hold the caller longer than this. The limit never cuts a scan short: when
+# it passes, the scan in progress finishes and sends SIGKILL to every member
+# it finds, one more SIGKILL scan and the verification scan follow, and the
+# sweep then ends as incomplete. A scan costs one sandbox
+# check for a process that may read the deny marker (outside every sandbox,
+# or in one that allows the read, such as a default-mode run), three checks
+# and one identity lookup for a process in another sandbox that refuses the
+# read (a concurrent strict run), and three checks and two identity lookups
+# for a member, so on a loaded machine with thousands of processes
+# the scans, not the grace periods, set the duration.
+SWEEP_SECONDS = 15.0
 AuditToken = C.c_uint32 * 8
 
 
@@ -56,6 +68,9 @@ class Darwin:
         return token
 
     def pids(self):
+        # Every process, not only this user's: a member that changed its real
+        # user cannot be signaled from here, but the sweep must find it to
+        # report that it is incomplete.
         size = self.proc.proc_listpids(PROC_ALL_PIDS, 0, None, 0)
         if size <= 0:
             raise RuntimeError('cannot enumerate processes')
@@ -68,6 +83,15 @@ class Darwin:
                 return [pid for pid in buf[:used // C.sizeof(C.c_int)] if pid > 0]
             size = C.sizeof(buf) * 2
 
+    def denied(self, pid, directory):
+        """Whether `pid` is refused the deny marker.
+
+        A member is, and so is a process in any other sandbox that refuses
+        the read, so this only rules processes out; the fingerprint decides.
+        """
+        return self.check(pid, b'file-read-data', SANDBOX_FILTER_PATH,
+                          C.c_char_p(os.fsencode(directory / 'deny'))) == 1
+
     def fingerprint(self, pid, directory):
         return tuple(self.check(pid, b'file-read-data', SANDBOX_FILTER_PATH,
                                 C.c_char_p(os.fsencode(directory / name)))
@@ -75,6 +99,11 @@ class Darwin:
 
     def members(self, directory):
         for pid in self.pids():
+            # One call rules out a process outside the sandbox, which is
+            # nearly every process; the generation-checked identity is
+            # established only for the few that remain.
+            if not self.denied(pid, directory):
+                continue
             before = self.token(pid)
             if before is None or self.fingerprint(pid, directory) != (1, 0):
                 continue
@@ -141,37 +170,78 @@ def prepare(api, directory):
 def cleanup(api, directory):
     if api.fingerprint(os.getpid(), directory) != (0, 0):
         raise RuntimeError('marker files or sandbox_check are no longer usable')
-    # Rescan through the grace period: a TERM handler may fork another child.
+    limit = time.monotonic() + SWEEP_SECONDS
     failures = {}
+
+    def send(token, sig):
+        try:
+            api.send(token, sig)
+        except OSError as exc:
+            # One member may have changed credentials. Retain its
+            # error, but still signal others and attempt escalation.
+            code = errno.errorcode.get(exc.errno, str(exc.errno))
+            failures[bytes(token), sig] = (
+                f'PID {token[5]} generation {token[7]} '
+                f'{signal.Signals(sig).name}: {code} ({exc})')
+
+    def scan(sig, sent):
+        """One pass over all processes; each member is signaled as it is found.
+
+        Signaling inside the pass means a slow pass leaves no found member
+        unsignaled. Once the sweep limit has passed, the rest of the pass
+        sends SIGKILL, and the members found before that point get it too.
+        Returns the members and whether the limit passed.
+        """
+        members, killed = [], set()
+        for token in api.members(directory):
+            identity = bytes(token)
+            members.append(token)
+            overdue = time.monotonic() >= limit
+            if overdue or sig == signal.SIGKILL:
+                send(token, signal.SIGKILL)
+                killed.add(identity)
+            elif identity not in sent:
+                send(token, sig)
+                sent.add(identity)
+        overdue = time.monotonic() >= limit
+        if overdue:
+            for token in members:
+                if bytes(token) not in killed:
+                    send(token, signal.SIGKILL)
+        return members, overdue
+
+    def incomplete(*found):
+        return RuntimeError('; '.join([
+            *failures.values(), *found,
+            f'the sweep passed its limit of {SWEEP_SECONDS:g} s; the sweep is incomplete']))
+
+    # Rescan through the grace period: a TERM handler may fork another child.
+    late = False
     for sig, seconds in ((signal.SIGTERM, TERM_SECONDS), (signal.SIGKILL, KILL_SECONDS)):
         sent = set()
         deadline = time.monotonic() + seconds
         while True:
-            members = list(api.members(directory))
-            if not members:
+            members, late = scan(sig, sent)
+            if late or not members:
                 break
-            for token in members:
-                identity = bytes(token)
-                if sig == signal.SIGTERM and identity in sent:
-                    continue
-                try:
-                    api.send(token, sig)
-                except OSError as exc:
-                    # One member may have changed credentials. Retain its
-                    # error, but still signal others and attempt escalation.
-                    code = errno.errorcode.get(exc.errno, str(exc.errno))
-                    failures[identity, sig] = (
-                        f'PID {token[5]} generation {token[7]} '
-                        f'{signal.Signals(sig).name}: {code} ({exc})')
-                sent.add(identity)
             if time.monotonic() >= deadline:
                 break
             time.sleep(SCAN_SECONDS)
-        if not members:
+        if late or not members:
             break
-    problems = list(failures.values())
-    if list(api.members(directory)):
-        problems.append('sandbox members remain after SIGKILL')
+    if late:
+        # A member killed by the overdue pass may have forked after the
+        # process listing and before its own SIGKILL. One more SIGKILL pass
+        # reaches that child before the verification below.
+        scan(signal.SIGKILL, set())
+    # Always verify with one more pass. A pass is not a snapshot: a member can
+    # fork and exit between the process listing and its own check, so a pass
+    # that found nobody does not prove that nobody is left.
+    members, overdue = scan(signal.SIGKILL, set())
+    remain = ['sandbox members remain after SIGKILL'] if members else []
+    if late or overdue:
+        raise incomplete(*remain)
+    problems = [*failures.values(), *remain]
     if problems:
         raise RuntimeError('; '.join(problems))
 

@@ -7,6 +7,44 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-11
+
+### Security
+
+- macOS default mode no longer lets a sandboxed command push input into the
+  launch terminal. `TIOCSTI` let a command type text that the parent shell
+  ran after the sandbox exited. The default profile now denies `hid-control`,
+  which governs that request on macOS 27.2; strict mode already refused it.
+  Terminal modes, window size, and process-group requests are unaffected.
+  The denial also blocks synthetic keyboard and mouse events from inside a
+  sandbox.
+
+### Fixed
+
+- macOS `--strict` refused every terminal control request, so no full-screen
+  program could start: `stty raw` failed with `TIOCGETD: Operation not
+  permitted`, and terminal interfaces failed to enter raw mode. When stdin,
+  stdout, or stderr is a terminal (`/dev/console`, `/dev/tty*`, or `/dev/cu.*`
+  with letters, digits, dots, underscores, and hyphens), the strict profile
+  now allows control requests on that device, by exact path, and on `/dev/tty`
+  when it is the controlling terminal. Writing to the device by path is
+  allowed only when one of those descriptors holds it open for writing.
+  Input injection (`TIOCSTI`) stays refused: on macOS 27.2 the sandbox
+  decides it under `hid-control`, which strict never allows and every strict
+  profile now denies by name. See `docs/security.md`.
+
+### Changed
+
+- The macOS strict teardown makes one sandbox check for a process that may
+  read the sweep's deny marker (outside every sandbox, or in one that allows
+  the read, such as a default-mode run), instead of two checks and one
+  identity lookup for every process. A process in another sandbox that
+  refuses the read (a concurrent strict run) costs three checks and one
+  lookup, a member three checks and two lookups. Each member is signaled as soon as a
+  scan finds it. After 15 seconds the scan in progress finishes and sends KILL
+  to every member it finds; one more KILL scan and the verification scan
+  follow, and scode warns that the sweep is incomplete.
+
 ## [0.7.0] - 2026-12-05
 
 ### Added

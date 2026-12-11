@@ -84,3 +84,31 @@ check_teardown() {
   run grep -F "(trap '' INT TERM HUP QUIT; exec /usr/bin/python3 -I \"\$SCODE_TEARDOWN_DIR/helper.py\" cleanup" "$SCODE_SOURCE"
   [ "$status" -eq 0 ]
 }
+
+@test "strict teardown: a member under another user is found and reported" {
+  run python3 -I "$BATS_TEST_DIRNAME/strict_teardown_checks.py" other-user
+  echo "$output"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"other user: a member that cannot be signaled is found and reported"* ]]
+}
+
+@test "strict teardown: a scan costs one check per outside process and lists every user" {
+  run python3 -I "$BATS_TEST_DIRNAME/strict_teardown_checks.py" scan-cost
+  echo "$output"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"scan cost: one check per outside process"* ]]
+}
+
+@test "strict teardown: an overdue pass still kills every member it finds and warns" {
+  run python3 -I "$BATS_TEST_DIRNAME/strict_teardown_checks.py" sweep-deadline
+  echo "$output"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"sweep limit: clean run is two passes"* ]]
+}
+
+@test "strict teardown: a pass that found nobody is still verified" {
+  run python3 -I "$BATS_TEST_DIRNAME/strict_teardown_checks.py" final-scan
+  echo "$output"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"final scan: a pass that found nobody is verified"* ]]
+}
