@@ -168,11 +168,14 @@ and one identity lookup. A run that left nothing behind costs two scans: the
 second verifies the first, because a member can fork and exit while a scan is
 in progress.
 
-The sweep has a limit of 15 seconds. The limit never cuts a scan short: when
-it passes, the scan in progress finishes and sends KILL to every member it
-finds. One more KILL scan follows, for a child forked while that scan ran,
-then the verification scan, and scode then warns that the sweep is incomplete and that detached
-descendants may survive.
+The sweep has a limit of 15 seconds. The limit never cuts a scan short. When
+it passes during a TERM or KILL scan, that scan finishes and sends KILL to
+every member it finds. One more KILL scan follows, for a child forked while
+that scan ran, then the verification scan, and scode warns that the sweep is
+incomplete and that detached descendants may survive. When the limit passes
+only during the verification scan, that scan finishes and no further scan
+follows: scode warns if it found a member, and the sweep counts as complete
+if it found none.
 
 ## Keychain services on macOS
 

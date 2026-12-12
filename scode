@@ -3869,7 +3869,6 @@ emit_strict_ancestor_metadata() {
 # coverage; macOS profile and runtime tests exercise this block, but its
 # lines do not contribute to the reported percentage.
 # SCODE_COVERAGE_EXCLUDE_START
-# Generate macOS sandbox profile (strict mode: deny default, allow specific)
 # Terminal devices the launch holds as stdin, stdout, or stderr, with the
 # access each is held with. Computed once in the main shell: the profile is
 # generated inside a command substitution, whose stdout is a pipe.
@@ -4006,6 +4005,7 @@ emit_strict_tty_rule() {
   return 0
 }
 
+# Generate macOS sandbox profile (strict mode: deny default, allow specific)
 generate_strict_profile() {
   local project_dir="$1"
   local fs_mode="$2"

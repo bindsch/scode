@@ -104,8 +104,9 @@ def signal_errors():
 
 def scan_cost():
     helper = load('helper', Path(__file__).parent.parent / 'lib/strict-teardown.py')
-    # A process outside the sandbox costs one check and no identity lookup;
-    # only a refused process gets the two-file fingerprint and both tokens.
+    # A process that may read the marker costs one check and no identity
+    # lookup. A refused process gets the two-file fingerprint and one
+    # lookup; only a member gets the second lookup.
     api = helper.Darwin.__new__(helper.Darwin)
     member = helper.AuditToken()
     member[5], member[7] = 30, 7
@@ -274,6 +275,19 @@ def final_scan():
             raise AssertionError('an overdue verification pass with a member reported success')
     assert 'sandbox members remain after SIGKILL' in message, message
     assert 'passed its limit' in message and 'the sweep is incomplete' in message, message
+    # Only the verification pass is overdue and it finds nobody: the sweep
+    # is clean and must not be reported as incomplete.
+    clock = Clock()
+
+    def slow_but_clean(directory):
+        if api.members.call_count == 2:
+            clock.now = helper.SWEEP_SECONDS + 1
+        return iter(())
+
+    api = quiet_api(helper, slow_but_clean)
+    with patch.object(helper.time, 'monotonic', clock), patch.object(helper.time, 'sleep'):
+        helper.cleanup(api, Path('/unused'))
+    assert api.members.call_count == 2 and signals(api) == []
     print('final scan: a pass that found nobody is verified; a late member is killed and reported')
 
 

@@ -21,10 +21,12 @@ TERM_SECONDS = 1.0
 KILL_SECONDS = 1.0
 SCAN_SECONDS = 0.05
 # One sweep (TERM grace, KILL grace, and the scans in between) should not
-# hold the caller longer than this. The limit never cuts a scan short: when
-# it passes, the scan in progress finishes and sends SIGKILL to every member
-# it finds, one more SIGKILL scan and the verification scan follow, and the
-# sweep then ends as incomplete. A scan costs one sandbox
+# hold the caller longer than this. The limit never cuts a scan short. When
+# it passes during a TERM or KILL scan, that scan finishes and sends SIGKILL
+# to every member it finds, one more SIGKILL scan and the verification scan
+# follow, and the sweep ends as incomplete. When it passes only during the
+# verification scan, that scan finishes and nothing follows: the sweep is
+# incomplete if the scan found a member and complete otherwise. A scan costs one sandbox
 # check for a process that may read the deny marker (outside every sandbox,
 # or in one that allows the read, such as a default-mode run), three checks
 # and one identity lookup for a process in another sandbox that refuses the
@@ -99,9 +101,11 @@ class Darwin:
 
     def members(self, directory):
         for pid in self.pids():
-            # One call rules out a process outside the sandbox, which is
-            # nearly every process; the generation-checked identity is
-            # established only for the few that remain.
+            # One call rules out a process that may read the deny marker.
+            # A process in any sandbox that refuses the read (this one, a
+            # concurrent strict run, an app-sandboxed program) goes on to
+            # the fingerprint and one identity lookup; only a member gets
+            # the second lookup.
             if not self.denied(pid, directory):
                 continue
             before = self.token(pid)
@@ -239,7 +243,9 @@ def cleanup(api, directory):
     # that found nobody does not prove that nobody is left.
     members, overdue = scan(signal.SIGKILL, set())
     remain = ['sandbox members remain after SIGKILL'] if members else []
-    if late or overdue:
+    # The limit passing during this pass alone does not make a clean sweep
+    # incomplete: the pass ran to its end and found nobody.
+    if late or (overdue and remain):
         raise incomplete(*remain)
     problems = [*failures.values(), *remain]
     if problems:

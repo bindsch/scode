@@ -342,6 +342,12 @@ scratch accounting and removal. It enumerates processes and uses
 `sandbox_check` to identify this pair of permissions, regardless of parent,
 process group, `setsid`, or double fork. It sends SIGTERM, rescans during a
 one-second grace period, then sends SIGKILL and rescans for up to one second.
+A verification scan always follows and itself sends SIGKILL to any member it
+finds. The sweep has a limit of 15 seconds: a scan in progress is never cut
+short, but once the limit passes during a TERM or KILL scan, one more KILL
+scan and the verification scan follow and scode warns that the sweep is
+incomplete and that detached descendants may survive. See
+[strict teardown cost](security.md#strict-teardown-cost-on-macos).
 Signals use Darwin audit tokens with PID generations, so PID reuse cannot
 redirect a signal to a different process.
 

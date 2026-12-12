@@ -41,9 +41,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   identity lookup for every process. A process in another sandbox that
   refuses the read (a concurrent strict run) costs three checks and one
   lookup, a member three checks and two lookups. Each member is signaled as soon as a
-  scan finds it. After 15 seconds the scan in progress finishes and sends KILL
-  to every member it finds; one more KILL scan and the verification scan
-  follow, and scode warns that the sweep is incomplete.
+  scan finds it, and a verification scan always follows. When 15 seconds pass
+  during a TERM or KILL scan, that scan finishes and sends KILL to every
+  member it finds; one more KILL scan and the verification scan follow, and
+  scode warns that the sweep is incomplete.
 
 ## [0.7.0] - 2026-12-05
 
