@@ -189,7 +189,9 @@ def no_ps(scode, project):
     # opened through /dev/tty still holds it: /dev/tty alone is granted, with
     # that descriptor's access. A descriptor naming its device keeps the device.
     out = Path(project) / 'nops.out'
-    os.environ['OUT'], os.environ['SRC'] = str(out), scode
+    # The definitions come from the launcher source: under coverage `scode`
+    # is the kcov wrapper, which defines none of them.
+    os.environ['OUT'], os.environ['SRC'] = str(out), os.environ.get('SCODE_SOURCE') or scode
     helper = r"""
 definitions="$(awk '/^[a-zA-Z_][a-zA-Z0-9_]*\(\) \{/ { emit=1 } emit { print } /^}/ { emit=0 }' "$SRC")"
 eval "$definitions"
@@ -204,6 +206,7 @@ held="$(/usr/bin/tty)"
     status, seen = on_pty(['/bin/bash', '-c', helper])
     lines = out.read_text().splitlines()
     assert status == 0 and len(lines) == 3, (status, lines, seen[-300:])
+    assert 'command not found' not in seen, seen[-300:]
     assert lines[0] == 'via-tty: /dev/tty | 1 | 0', lines
     match = re.fullmatch(r'direct (/dev/ttys[0-9]+): (/dev/ttys[0-9]+) \| 1 \| 1', lines[1])
     assert match and match.group(1) == match.group(2), lines

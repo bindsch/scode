@@ -6,10 +6,20 @@ load test_helper
 # `stty raw` under `scode --strict` failed with
 # "stty: TIOCGETD: Operation not permitted".
 
+# kcov traces Bash 3.2 through the script's own output: it replaces the
+# launcher's stdout and stderr with pipes and forwards what is written there.
+# Under coverage only stdin can be a terminal, so a case whose only terminal
+# is stdout or stderr cannot be set up and is skipped. The launcher source is
+# passed separately, because "$SCODE" is then the coverage wrapper.
+require_terminal_on_output() {
+  [[ -z "${SCODE_KCOV_BINARY:-}" ]] || skip "kcov replaces stdout and stderr of the traced launcher with pipes"
+}
+
 check_tty() {
   [[ "$(uname -s)" == Darwin ]] || skip "macOS Seatbelt terminal rule"
+  case "$1" in stdout-only|log-stderr) require_terminal_on_output ;; esac
   require_runtime_sandbox
-  run /usr/bin/python3 -I "$BATS_TEST_DIRNAME/strict_tty.py" "$SCODE" "$TEST_PROJECT" "$1"
+  run env SCODE_SOURCE="$SCODE_SOURCE" /usr/bin/python3 -I "$BATS_TEST_DIRNAME/strict_tty.py" "$SCODE" "$TEST_PROJECT" "$1"
   echo "$output"
   [ "$status" -eq 0 ]
 }
