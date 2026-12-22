@@ -95,6 +95,48 @@ load login_store_helper
   [[ "$output" == *"not a regular executable"* ]]
 }
 
+@test "login-store: the native installer's version file is the launcher, by path and through its link" {
+  require_node
+  # Claude Code 2.1.351: ~/.local/bin/claude links to
+  # ~/.local/share/claude/versions/2.1.351. codemux resolves the link and
+  # passes the version file; before 0.7.2 that file got no grant and Claude
+  # reported "Not logged in".
+  local versions="$HOME/.local/share/claude/versions" mode
+  mkdir -p "$versions" "$HOME/.local/bin"
+  cp "$(type -P true)" "$versions/2.1.351"
+  ln -s "$versions/2.1.351" "$HOME/.local/bin/claude"
+  for mode in '' --strict; do
+    run_profile --login-store $mode -- "$versions/2.1.351"
+    assert_access "$HOME/Library/Keychains/fixture" yes
+    [[ "$output" == *"allowing login store:"* ]]
+    [[ "$output" != *"not a known harness"* && "$output" != *"no automatic login-store grant:"* ]]
+    run_profile --login-store $mode -- "$HOME/.local/bin/claude"
+    assert_access "$HOME/Library/Keychains/fixture" yes
+  done
+}
+
+@test "login-store: a version-named file gets no grant as a script, outside the installer directory, or in the project" {
+  require_node
+  local versions="$HOME/.local/share/claude/versions"
+  mkdir -p "$versions" "$HOME/.local/share/other/versions" "$HOME/project/claude/versions"
+  printf '#!/bin/sh\nexit 0\n' > "$versions/2.1.351"
+  chmod +x "$versions/2.1.351"
+  run_profile --login-store -- "$versions/2.1.351"
+  assert_access "$HOME/Library/Keychains/fixture" no
+  [[ "$output" == *"interpreter entry script"* ]]
+  cp "$(type -P true)" "$HOME/.local/share/other/versions/2.1.351"
+  run_profile --login-store -- "$HOME/.local/share/other/versions/2.1.351"
+  assert_access "$HOME/Library/Keychains/fixture" no
+  [[ "$output" == *"not a known harness"* ]]
+  cp "$(type -P true)" "$versions/helper"
+  run_profile --login-store -- "$versions/helper"
+  assert_access "$HOME/Library/Keychains/fixture" no
+  cp "$(type -P true)" "$HOME/project/claude/versions/2.1.351"
+  run_profile --login-store -- "$HOME/project/claude/versions/2.1.351"
+  assert_access "$HOME/Library/Keychains/fixture" no
+  [[ "$output" == *"inside the project"* ]]
+}
+
 @test "login-store: interpreter entry scripts reached by name are declined" {
   require_node
   local harness mode layout

@@ -26,7 +26,8 @@ On macOS, login-store access is off by default. `--login-store` or user-config
 strict modes. `~/Library/Keychains` becomes read-write so the harness can rewrite
 its own item when its token refreshes. `~/Library/Preferences/com.apple.security.plist`
 is read-only when it exists; the grant never permits creating it when absent.
-The invoked name must be the harness name (optionally `.exe`), resolving to a
+The invoked name must be the harness name (optionally `.exe`), or Claude Code's
+native-installer file `claude/versions/<version>` itself (0.7.2+), resolving to a
 regular executable outside the project. Native version-number targets and
 Homebrew `bin/claude.exe` targets qualify. So does a harness run through
 `/usr/bin/env` when env is given nothing but `HOME` and `XDG_*_HOME`

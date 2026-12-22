@@ -49,7 +49,7 @@ fi
 readonly ACCOUNT_HOME
 
 readonly PROGRAM_NAME="scode"
-readonly PROGRAM_VERSION="0.7.1"
+readonly PROGRAM_VERSION="0.7.2"
 readonly DARWIN_STRICT_SYSTEM_PATHS=(/usr /opt /System /Library /private/var/db
   /private/var/run /private/var/select /private/etc /dev /bin /sbin /etc)
 readonly LINUX_SYSTEM_PATHS=(/usr /opt /lib /lib64 /bin /sbin /etc)
@@ -85,6 +85,19 @@ readonly HARNESS_PACKAGES=(
   '@anthropic-ai/claude-code:claude'
   # Codex 0.164.0: Homebrew's codex-package.json (native installation).
   '@openai/codex:codex'
+  # Gemini CLI 0.60.0: /opt/homebrew/lib/node_modules/@google/gemini-cli/bundle/gemini.js.
+  '@google/gemini-cli:gemini'
+  # Qwen Code 0.24.0: /opt/homebrew/lib/node_modules/@qwen-code/qwen-code/cli-entry.js.
+  '@qwen-code/qwen-code:qwen'
+)
+
+# Native installers keep each release in a file named by its version number.
+# Each entry is directory:harness; the directory is the path's last two
+# components before the file, and the file name must be a version number.
+readonly HARNESS_VERSION_DIRS=(
+  # Claude Code 2.1.351 native installer: ~/.local/bin/claude links to
+  # ~/.local/share/claude/versions/2.1.351.
+  'claude/versions:claude'
 )
 
 # Default blocked directories — personal files and credentials
@@ -856,7 +869,8 @@ Strict Mode Auto-Allow:
   --login-store or user login_store: true opts in for normal and strict claude/agy
   runs: ~/Library/Keychains is read-write so the harness can refresh its own item;
   ~/Library/Preferences/com.apple.security.plist is read-only when it exists.
-  The invoked name must be claude or agy (optionally .exe), resolving to a regular
+  The invoked name must be claude or agy (optionally .exe), or Claude Code's
+  native-installer file claude/versions/<version> itself, resolving to a regular
   executable outside the project. Version-number targets qualify; interpreter
   entry scripts and shell -c wrappers do not. Both modes report granted paths.
   Every process in that sandbox can read Keychain items whose access list trusts
@@ -1960,6 +1974,28 @@ is_known_harness() {
   for package in "${HARNESS_PACKAGES[@]}"; do
     if [[ "$package_path" == "${package%:*}/"* ]]; then
       printf '%s\n' "${package##*:}"
+      return 0
+    fi
+  done
+  # A resolved native-installer path ends in <directory>/<version number>.
+  for package in "${HARNESS_VERSION_DIRS[@]}"; do
+    if is_native_installer_file "$1" "${package##*:}"; then
+      printf '%s\n' "${package##*:}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# True when the path is the named harness's native-installer release file:
+# <installer directory>/<version number>. This is the harness binary itself,
+# not an entry script or a wrapper.
+is_native_installer_file() {
+  local file="${1##*/}" dir entry
+  [[ "$1" == */* && "$file" =~ ^[0-9]+([.][0-9]+)+(-[0-9A-Za-z.-]+)?([+][0-9A-Za-z.-]+)?$ ]] || return 1
+  dir="/${1%/*}"
+  for entry in "${HARNESS_VERSION_DIRS[@]}"; do
+    if [[ "${entry##*:}" == "$2" && "$dir" == *"/${entry%:*}" ]]; then
       return 0
     fi
   done
@@ -6060,7 +6096,8 @@ decide_keychain_reach() {
   elif [[ "$CLI_TRUST" == untrusted ]]; then
     declined="--trust untrusted disables automatic grants"
   elif [[ "${launcher##*/}" != "$DETECTED_HARNESS" &&
-          "${launcher##*/}" != "$DETECTED_HARNESS.exe" ]]; then
+          "${launcher##*/}" != "$DETECTED_HARNESS.exe" ]] &&
+       ! is_native_installer_file "$launcher" "$DETECTED_HARNESS"; then
     declined="the invoked name is not the harness launcher (entry scripts and wrappers are ineligible)"
   elif [[ -z "$binary" || ! -f "$binary" || ! -x "$binary" ]]; then
     declined="the harness target is not a regular executable"

@@ -13,10 +13,16 @@ evaluation. An argument such as `echo claude` does not select Claude state.
 
 If the basename is unknown, detection checks the full path for a supported
 `node_modules` package directory: `@github/copilot`,
-`@earendil-works/pi-coding-agent`, `@anthropic-ai/claude-code`, or
-`@openai/codex`. Resolved entry scripts such as Copilot's `npm-loader.js`
+`@earendil-works/pi-coding-agent`, `@anthropic-ai/claude-code`,
+`@openai/codex`, `@google/gemini-cli`, or `@qwen-code/qwen-code`. Resolved entry scripts such as Copilot's `npm-loader.js`
 and pi's `dist/bundle/cli.js` select the mapped harness name and state grants.
 An unrelated `cli.js` remains unknown.
+
+A file named by a version number directly inside a `claude/versions`
+directory, such as `~/.local/share/claude/versions/2.1.351`, is Claude Code's
+native-installer binary and selects `claude` (0.7.2+). A caller that resolves
+`~/.local/bin/claude` before starting scode passes this path. A version-named
+file in any other directory remains unknown.
 
 A standalone executable named `agent` is unknown. An executable symlink named
 `agent` resolving to `cursor-agent` is recognized by its canonical name.
@@ -89,7 +95,8 @@ keychain directory. It cannot change the default keychain or search list through
 the read-only preference file. Other Library paths remain blocked. The launcher never reads or copies a
 login: one login store means scode cannot create a stale refresh-token copy.
 
-The invoked name must be `claude` or `agy` (optionally `.exe`) and its resolved
+The invoked name must be `claude` or `agy` (optionally `.exe`), or Claude Code's
+native-installer file `claude/versions/<version>` itself (0.7.2+), and its resolved
 target must be a regular executable outside the project. Native installs such as
 `~/.local/bin/claude -> ~/.local/share/claude/versions/2.0.99` and Homebrew targets
 ending in `bin/claude.exe` qualify. Interpreter entry scripts and wrappers,

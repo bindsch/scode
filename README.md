@@ -1,6 +1,6 @@
 # scode
 
-> **Beta software (v0.7.1).** Defaults and compatibility may change.
+> **Beta software (v0.7.2).** Defaults and compatibility may change.
 
 scode runs commands inside an OS sandbox on macOS or Linux. It uses a shared
 policy for coding tools without a daemon or container service.
@@ -34,7 +34,8 @@ On macOS, login-store access is off by default. `--login-store` or user-config
 `login_store: true` opts in for normal and strict `claude` and `agy` runs.
 The grant makes `~/Library/Keychains` read-write so the harness can refresh its
 own item. `~/Library/Preferences/com.apple.security.plist` is read-only when it
-exists. The invoked name must be the harness name (optionally `.exe`), resolving
+exists. The invoked name must be the harness name (optionally `.exe`), or Claude Code's
+native-installer file `claude/versions/<version>` itself (0.7.2+), resolving
 to a regular executable outside the project. Native version-number targets
 qualify; interpreter entry scripts and shell `-c` wrappers do not. A harness
 run as `/usr/bin/env HOME=... XDG_*_HOME=... /absolute/path` qualifies as well

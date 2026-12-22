@@ -7,6 +7,24 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.7.2] - 2026-12-17
+
+### Fixed
+
+- Claude Code installed by its native installer was not recognized. Since
+  Claude Code 2.1.351, `~/.local/bin/claude` links to
+  `~/.local/share/claude/versions/<version>`, and a caller that resolves the
+  link (codemux does) passes a file named by the version number. scode logged
+  "not a known harness", gave no state or login-store grant, and Claude
+  reported "Not logged in". A file named by a version number directly inside
+  a `claude/versions` directory is now Claude, and it is eligible for the
+  login-store grant under the same conditions as a file named `claude`: a
+  regular executable that is not an interpreter script and is outside the
+  project.
+- The Gemini CLI and Qwen Code package entry scripts
+  (`@google/gemini-cli`, `@qwen-code/qwen-code`) are recognized when a caller
+  passes the resolved script path.
+
 ## [0.7.1] - 2026-12-11
 
 ### Security
