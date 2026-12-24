@@ -830,6 +830,29 @@ SH
   [ "$status" -eq 0 ]
   [[ "$output" == *"allowing login store"* ]]
   [[ "$output" != *"(deny mach-lookup"* ]]
+  # A caller-owned home adds USERPROFILE (codemux --harness-home). 0.7.2
+  # declined it as another assignment, which left the harness without the
+  # keychain and its login.
+  run "$SCODE" --dry-run --login-store -C "$HOME/project" -- /usr/bin/env "HOME=$private" \
+    "USERPROFILE=$private" "XDG_CONFIG_HOME=$private/.config" "$harness" --flag
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"allowing login store"* ]]
+  [[ "$output" != *"(deny mach-lookup"* ]]
+  # Claude Code's configuration-home names are home assignments for claude
+  # and for no other harness.
+  local claude_harness="$TEST_PROJECT/bin/claude"
+  cp /usr/bin/true "$claude_harness"
+  run "$SCODE" --dry-run --login-store -C "$HOME/project" -- /usr/bin/env "HOME=$HOME" "USERPROFILE=$HOME" \
+    "XDG_CONFIG_HOME=$private/.config" "CLAUDE_CONFIG_DIR=$private" "CLAUDE_SECURESTORAGE_CONFIG_DIR=" \
+    "$claude_harness" -p
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"allowing login store"* ]]
+  [[ "$output" != *"(deny mach-lookup"* ]]
+  run "$SCODE" --dry-run --login-store -C "$HOME/project" -- /usr/bin/env "HOME=$private" \
+    "CLAUDE_CONFIG_DIR=$private" "$harness"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"not the harness launcher"* ]]
+  [[ "$output" == *"(deny mach-lookup"* ]]
   # Without the opt-in it is declined like any other launch.
   run "$SCODE" --dry-run -C "$HOME/project" -- /usr/bin/env "HOME=$private" "$harness"
   [ "$status" -eq 0 ]

@@ -101,7 +101,7 @@ target must be a regular executable outside the project. Native installs such as
 `~/.local/bin/claude -> ~/.local/share/claude/versions/2.0.99` and Homebrew targets
 ending in `bin/claude.exe` qualify. Interpreter entry scripts and wrappers,
 including shell `-c` strings, do not qualify, with one exception: the harness
-run as `/usr/bin/env` with nothing but `HOME` and `XDG_*_HOME` assignments and
+run as `/usr/bin/env` with nothing but `HOME` and `XDG_*_HOME` assignments (0.7.3+: `USERPROFILE` too, and for Claude Code `CLAUDE_CONFIG_DIR` and `CLAUDE_SECURESTORAGE_CONFIG_DIR`) and
 then its absolute path, the form a caller uses to give it a private home. A declined grant reports
 the reason and both paths with their access modes. Redirected login-store paths
 are not automatically granted. Both normal and strict modes report granted paths.

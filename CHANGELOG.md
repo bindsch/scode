@@ -7,6 +7,27 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.7.3] - 2026-12-24
+
+### Fixed
+
+- A launch started far more subshells than it needed. With the grants and
+  blocks a harness wrapper passes, building the policy started about 1,600
+  subshells, most of them in the path comparisons made for each pair of
+  policy entries. Those comparisons, and the lower-casing done when a
+  staged grant is compared with a block, now run without a subshell, which
+  leaves about 180. This shortens a launch on a machine that is slow to
+  start processes. It does not help on a machine stalled on disk I/O, where
+  the same dry run still took between 3 and 220 seconds after the change.
+- A harness given a caller-owned home lost its macOS login. A caller that
+  runs the harness as `/usr/bin/env HOME=... USERPROFILE=... XDG_*_HOME=...
+  /absolute/path` (codemux `--harness-home`) was declined the login-store
+  grant, because `USERPROFILE` counted as an assignment other than a home
+  assignment, and Claude Code then reported a revoked login. `USERPROFILE`
+  is now a home assignment, and so are `CLAUDE_CONFIG_DIR` and
+  `CLAUDE_SECURESTORAGE_CONFIG_DIR` when the harness is Claude Code. Any
+  other assignment still declines the grant.
+
 ## [0.7.2] - 2026-12-17
 
 ### Fixed

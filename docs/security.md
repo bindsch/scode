@@ -31,7 +31,8 @@ native-installer file `claude/versions/<version>` itself (0.7.2+), resolving to 
 regular executable outside the project. Native version-number targets and
 Homebrew `bin/claude.exe` targets qualify. So does a harness run through
 `/usr/bin/env` when env is given nothing but `HOME` and `XDG_*_HOME`
-assignments followed by the harness's absolute path (one without `=`), which is
+assignments (0.7.3+: `USERPROFILE` too, and for Claude Code
+`CLAUDE_CONFIG_DIR` and `CLAUDE_SECURESTORAGE_CONFIG_DIR`) followed by the harness's absolute path (one without `=`), which is
 how a caller gives the harness a private home. A `HOME` given there must be an
 absolute path whose `Library/Keychains` is the same directory, with the same
 `login.keychain-db`, must hold no

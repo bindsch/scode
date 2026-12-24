@@ -49,7 +49,7 @@ fi
 readonly ACCOUNT_HOME
 
 readonly PROGRAM_NAME="scode"
-readonly PROGRAM_VERSION="0.7.2"
+readonly PROGRAM_VERSION="0.7.3"
 readonly DARWIN_STRICT_SYSTEM_PATHS=(/usr /opt /System /Library /private/var/db
   /private/var/run /private/var/select /private/etc /dev /bin /sbin /etc)
 readonly LINUX_SYSTEM_PATHS=(/usr /opt /lib /lib64 /bin /sbin /etc)
@@ -555,11 +555,52 @@ normalize_match_path() {
   printf '%s\n' "$p"
 }
 
+# The same normalization without a subshell: the result is left in
+# NORMALIZED_MATCH_PATH. The path tests below run once per pair of policy
+# entries, several hundred times a launch, and a fork per call made a launch
+# take minutes on a machine that is slow to fork.
+NORMALIZED_MATCH_PATH=""
+normalize_match_path_var() {
+  local p="$1"
+  if [[ -n "$p" ]]; then
+    while [[ "$p" == //* ]]; do
+      p="/${p#//}"
+    done
+    while [[ "$p" != "/" && "$p" == */ ]]; do
+      p="${p%/}"
+    done
+    [[ -z "$p" ]] && p="/"
+  fi
+  NORMALIZED_MATCH_PATH="$p"
+}
+
+# ASCII lower case without a subshell, as `LC_ALL=C tr '[:upper:]' '[:lower:]'`
+# gives: the result is left in ASCII_LOWERED.
+ASCII_LOWERED=""
+ascii_lower_var() {
+  # Byte by byte, as tr does under LC_ALL=C: in a multibyte locale that is
+  # not UTF-8 an ASCII letter can be the second byte of a character, and
+  # the substitutions below would then leave it as it is.
+  local LC_ALL=C
+  local s="$1"
+  if [[ "$s" == *[ABCDEFGHIJKLMNOPQRSTUVWXYZ]* ]]; then
+    s="${s//A/a}"; s="${s//B/b}"; s="${s//C/c}"; s="${s//D/d}"; s="${s//E/e}"
+    s="${s//F/f}"; s="${s//G/g}"; s="${s//H/h}"; s="${s//I/i}"; s="${s//J/j}"
+    s="${s//K/k}"; s="${s//L/l}"; s="${s//M/m}"; s="${s//N/n}"; s="${s//O/o}"
+    s="${s//P/p}"; s="${s//Q/q}"; s="${s//R/r}"; s="${s//S/s}"; s="${s//T/t}"
+    s="${s//U/u}"; s="${s//V/v}"; s="${s//W/w}"; s="${s//X/x}"; s="${s//Y/y}"
+    s="${s//Z/z}"
+  fi
+  ASCII_LOWERED="$s"
+}
+
 # Returns success when $1 is the same path as, or a descendant of, $2.
 is_same_or_descendant_path() {
   local child parent
-  child="$(normalize_match_path "$1")"
-  parent="$(normalize_match_path "$2")"
+  normalize_match_path_var "$1"
+  child="$NORMALIZED_MATCH_PATH"
+  normalize_match_path_var "$2"
+  parent="$NORMALIZED_MATCH_PATH"
   [[ -z "$child" || -z "$parent" ]] && return 1
   if [[ "$parent" == "/" ]]; then
     [[ "$child" == /* ]]
@@ -571,8 +612,10 @@ is_same_or_descendant_path() {
 # Returns success when $1 is a strict descendant of $2 (not equal).
 is_descendant_path() {
   local child parent
-  child="$(normalize_match_path "$1")"
-  parent="$(normalize_match_path "$2")"
+  normalize_match_path_var "$1"
+  child="$NORMALIZED_MATCH_PATH"
+  normalize_match_path_var "$2"
+  parent="$NORMALIZED_MATCH_PATH"
   [[ -z "$child" || -z "$parent" ]] && return 1
   if [[ "$parent" == "/" ]]; then
     [[ "$child" == /* && "$child" != "/" ]]
@@ -2406,8 +2449,10 @@ staged_path_regex() {
 # whole path, so a block spelled in another case names the same grant.
 staged_grant_overlaps_block() {
   local base block suffix
-  base="$(printf '%s' "$1" | LC_ALL=C tr '[:upper:]' '[:lower:]')"
-  block="$(printf '%s' "$2" | LC_ALL=C tr '[:upper:]' '[:lower:]')"
+  ascii_lower_var "$1"
+  base="$ASCII_LOWERED"
+  ascii_lower_var "$2"
+  block="$ASCII_LOWERED"
   paths_overlap_hierarchy "$base" "$block" && return 0
   [[ "$block" == "$base.tmp."* ]] || return 1
   suffix="${block#"$base.tmp."}"
@@ -6059,7 +6104,9 @@ decide_keychain_reach() {
   esac
   # The launcher is the command itself, or the absolute path that
   # /usr/bin/env runs after nothing but the home assignments a caller uses
-  # to give the harness a private home (codemux launches agy this way).
+  # to give the harness a private home (codemux launches agy this way, and
+  # every harness given a caller-owned home): HOME, USERPROFILE, the four
+  # XDG_*_HOME names, and for Claude Code its two configuration-home names.
   # Any other env argument, and any other wrapper, keeps the launch
   # ineligible: the word after it is then judged as the wrapper it is.
   local launcher="${REQUESTED_COMMAND[0]}" binary="$COMMAND_BINARY_PATH" word="" at=1
@@ -6069,7 +6116,14 @@ decide_keychain_reach() {
       word="${REQUESTED_COMMAND[$at]}"
       case "$word" in
         HOME=*) child_home="${word#HOME=}"; child_home_set=1; at=$((at + 1)) ;;
-        XDG_CONFIG_HOME=*|XDG_CACHE_HOME=*|XDG_DATA_HOME=*|XDG_STATE_HOME=*) at=$((at + 1)) ;;
+        USERPROFILE=*|XDG_CONFIG_HOME=*|XDG_CACHE_HOME=*|XDG_DATA_HOME=*|XDG_STATE_HOME=*) at=$((at + 1)) ;;
+        # Claude Code's own home variables: its configuration directory and
+        # the name its secure-storage entry is derived from. codemux gives
+        # a Claude session a caller-owned home with these.
+        CLAUDE_CONFIG_DIR=*|CLAUDE_SECURESTORAGE_CONFIG_DIR=*)
+          [[ "$DETECTED_HARNESS" == claude ]] || break
+          at=$((at + 1))
+          ;;
         *) break ;;
       esac
     done

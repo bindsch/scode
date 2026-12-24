@@ -1,6 +1,6 @@
 # scode
 
-> **Beta software (v0.7.2).** Defaults and compatibility may change.
+> **Beta software (v0.7.3).** Defaults and compatibility may change.
 
 scode runs commands inside an OS sandbox on macOS or Linux. It uses a shared
 policy for coding tools without a daemon or container service.
@@ -39,6 +39,8 @@ native-installer file `claude/versions/<version>` itself (0.7.2+), resolving
 to a regular executable outside the project. Native version-number targets
 qualify; interpreter entry scripts and shell `-c` wrappers do not. A harness
 run as `/usr/bin/env HOME=... XDG_*_HOME=... /absolute/path` qualifies as well
+(0.7.3+: `USERPROFILE` too, and for Claude Code `CLAUDE_CONFIG_DIR` and
+`CLAUDE_SECURESTORAGE_CONFIG_DIR`)
 (see [security](docs/security.md)).
 Both modes report the granted paths.
 Every process in that sandbox can read Keychain items whose access list trusts
