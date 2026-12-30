@@ -75,7 +75,9 @@ reporting descriptor and execs. Declarative tables and marked macOS
 profile blocks are also excluded from the denominator.
 Both platforms collect coverage; excluded macOS code is not measured just
 because macOS has a coverage job. Exact signal tests skip under kcov because
-its extra process changes signal delivery.
+its extra process changes signal delivery. On Linux kcov collects with its
+`DEBUG` method: the default one prints parts of multi-line strings into
+scode's output.
 
 ## Package metadata and notices
 
