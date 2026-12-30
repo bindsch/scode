@@ -37,7 +37,10 @@ many_grants() {
 traced_processes() {
   local trace="$TEST_PROJECT/trace.txt" functions word times count
   PS4='+@${BASH_SUBSHELL}${_seen[BASH_SUBSHELL]-N}${_seen[BASH_SUBSHELL]=}@ ' \
-    /bin/bash -px "$SCODE_SOURCE" "$@" > "$TEST_PROJECT/out.txt" 2> "$trace" || return 1
+    /bin/bash -px "$SCODE_SOURCE" "$@" > "$TEST_PROJECT/out.txt" 2> "$trace.raw" || return 1
+  # The processes of a pipeline write at the same time, and a long line is
+  # written in parts: a marker can stand in the middle of another line.
+  awk '{ gsub(/\++@[0-9]+N?@ /, "\n&") } 1' "$trace.raw" > "$trace"
   functions=" $(sed -n 's/^\([a-zA-Z_][a-zA-Z0-9_]*\)() {.*/\1/p' "$SCODE_SOURCE" | tr '\n' ' ')"
   count="$(grep -cE '^\++@[1-9][0-9]*N@ ' "$trace" || true)"
   grep -aE '^\++@[1-9][0-9]*N@ ' "$trace" >> "$TEST_PROJECT/external.txt" || true
