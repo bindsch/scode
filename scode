@@ -6735,11 +6735,11 @@ login_keychain_directories() {
     # A file that cannot be parsed is one Security.framework ignores.
     records=`exec "$DARWIN_PLIST_READER" -c "Print" "$prefs" 2>/dev/null` || continue
     for key in DefaultKeychain LoginKeychain DLDBSearchList; do
-      [[ "$records" == *"$key"* ]] || continue
+      case "$records" in *"$key"*) ;; *) continue ;; esac
       # Only an array records keychains. Every element is read, however
       # many there are; an element without a DbName names no keychain.
       probe="$("$DARWIN_PLIST_READER" -c "Print :$key" "$prefs" 2>/dev/null || true)"
-      [[ "$probe" == "Array {"* ]] || continue
+      case "$probe" in "Array {"*) ;; *) continue ;; esac
       index=0
       while "$DARWIN_PLIST_READER" -c "Print :$key:$index" "$prefs" >/dev/null 2>&1; do
         # The marker keeps a trailing newline that command substitution drops.
@@ -7625,7 +7625,7 @@ build_macos_profile() {
 ; Otherwise a warning reports that detached descendants may survive."
     elif [[ -x /usr/bin/python3 && -f "$SCODE_LIB_DIR/strict-teardown.py" ]] &&
         { IFS= read -r -d '' SCODE_TEARDOWN_HELPER < "$SCODE_LIB_DIR/strict-teardown.py" || true; } 2>/dev/null &&
-        [[ -n "$SCODE_TEARDOWN_HELPER" ]]; then
+        [[ -n "${SCODE_TEARDOWN_HELPER:+1}" ]]; then
       # The helper was read before the command could change it. This copy
       # proves beside the command that the kernel can identify this run's
       # processes, and sweeps after it.
