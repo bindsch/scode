@@ -1,4 +1,4 @@
-"""Compare two launchers byte for byte over many options and layouts.
+"""Compare two launchers byte for byte except for empty lines over many options and layouts.
 
 policy_compare.py REFERENCE LAUNCHER WORK [STRIDE [RANDOM_CASES [SEED]]]
 
@@ -258,10 +258,8 @@ def main():
         text = result.stdout + b'--- stderr\n' + b''.join(messages) + b'--- exit %d\n' % result.returncode
         if root is old:
             text = text.replace(os.fsencode(old), os.fsencode(new))
-        # New in 0.8.1, last but for the keychain rule. It only adds a deny. The
-        # number of blank lines around it depends on what comes before and after.
-        text = re.sub(rb'\n+; Directories above a blocked path keep their names\n\(deny file-write-unlink\n(  \(literal ".*"\)\n)+\)\n+', b'\n\n', text)
-        text = re.sub(rb'\n+(; Keychain |# Command: |--- stderr\n)', rb'\n\1', text)
+        # New in 0.8.1, last but for the keychain rule. It only adds a deny.
+        text = re.sub(rb'; Directories above a blocked path keep their names\n\(deny file-write-unlink\n(  \(literal ".*"\)\n)+\)\n', b'', text)
         if not platform:
             # 0.7.3 left the teardown rules out when its probe was slow, and
             # passed on two variables that starting python3 on macOS had added.
@@ -269,7 +267,9 @@ def main():
             text = re.sub(rb'env:(MANPATH|__CF_USER_TEXT_ENCODING)=.*\n', b'', text)
             text = re.sub(rb'scode: strict descendant teardown unavailable.*\n', b'', text)
             text = re.sub(rb'scode\.(teardown|no-sandbox|\d+)\.[A-Za-z0-9]{6,8}', rb'scode.\1.X', text)
-        return text
+        # Empty lines mean nothing in a policy, and a new section moves them. In
+        # messages they are not compared either.
+        return re.sub(rb'\n+', b'\n', text)
 
     # 0.7.3 ends with "blocked[@]: unbound variable" when the Bash 3.2 of macOS
     # generates the Linux arguments for --allow /; on Linux the case is compared.
