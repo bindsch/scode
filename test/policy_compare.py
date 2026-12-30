@@ -269,9 +269,10 @@ def main():
 
     # 0.7.3 ends with "blocked[@]: unbound variable" when the Bash 3.2 of macOS
     # generates the Linux arguments for --allow /; on Linux the case is compared.
-    crash = lambda case, platform: sys.platform == 'darwin' and platform == 'linux' and case[1] == ['--allow', '/']
-    cases = [(case, platform) for case in fixed_cases(homes, extra) for platform in ('darwin', 'linux')
-             if not crash(case, platform)][::stride]
+    def crashed(before, platform):
+        return sys.platform == 'darwin' and platform == 'linux' and b'blocked[@]: unbound variable' in before
+
+    cases = [(case, platform) for case in fixed_cases(homes, extra) for platform in ('darwin', 'linux')][::stride]
     rng = random.Random(seed)
     cases += [(random_case(rng, homes), rng.choice(('darwin', 'linux'))) for _ in range(count)]
     # Real launches: the engine is a stand-in, everything before it is real.
@@ -288,16 +289,20 @@ def main():
 
     different = 0
     accepted = 0
+    skipped = 0
     with concurrent.futures.ThreadPoolExecutor(min(12, os.cpu_count() or 4)) as pool:
         for (case, platform), before, after in pool.map(compare, cases):
             accepted += before.endswith(b'--- exit 0\n')
             if before == after:
                 continue
+            if crashed(before, platform) and after.endswith(b'--- exit 0\n'):
+                skipped += 1
+                continue
             different += 1
             print(f'DIFFERENT {platform or "launch"} {case[0].name} {case[1]} {case[2]} {case[3]}')
             lines = [text.decode(errors='backslashreplace').splitlines() for text in (before, after)]
             print('\n'.join(list(difflib.unified_diff(*lines, 'before', 'after', lineterm='', n=0))[:14]))
-    print(f'{len(cases)} cases, {accepted} with a policy, {different} different')
+    print(f'{len(cases)} cases, {accepted} with a policy, {different} different, {skipped} skipped: the reference crashes')
     return 1 if different or accepted < len(cases) // 2 else 0
 
 

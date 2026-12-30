@@ -1009,6 +1009,11 @@ is_descendant_path() {
 #              repetition, and the line "=/" when "/" itself is in the set
 # Grants usually share directories, so the second is short, and it is searched
 # first: Bash 3.2 needs milliseconds to search a long string.
+#
+# A text of several lines is searched with case, not [[ ]]: a shell trace
+# prints the operands of [[ ]] with their line breaks, and the coverage tool
+# takes such lines for scode's own output. The same holds for $'\n' inside
+# the parentheses of an array assignment.
 _sc_set=""
 _sc_above=""
 paths_to_set() {
@@ -1022,11 +1027,13 @@ paths_to_set() {
     at="${path%/*}"
     [[ "${at:-/}" != "$last" ]] || continue
     last="${at:-/}"
-    while [[ -n "$at" && "$_sc_above" != *$'\n'"$at"$'\n'* ]]; do
+    while [[ -n "$at" ]]; do
+      case "$_sc_above" in *$'\n'"$at"$'\n'*) break ;; esac
       _sc_above+="${at}"$'\n'
       at="${at%/*}"
     done
-    [[ -n "$at" || "$_sc_above" == *$'\n/\n'* ]] || _sc_above+=$'/\n'
+    [[ -z "$at" ]] || continue
+    case "$_sc_above" in *$'\n/\n'*) ;; *) _sc_above+=$'/\n' ;; esac
   done
   _sc_under_key=""
 }
@@ -1042,24 +1049,24 @@ path_is_under() {
   [[ "$at" == /* ]] || return 1
   if [[ "$at" != "/" && "${3:-}" != strict ]]; then
     parent="${at%/*}"
-    if [[ "$above" == *$'\n'"${parent:-/}"$'\n'* ]]; then
-      case "${!set}" in *$'\n'"$at"$'\n'*) return 0 ;; esac
-    fi
+    case "$above" in *$'\n'"${parent:-/}"$'\n'*)
+      case "${!set}" in *$'\n'"$at"$'\n'*) return 0 ;; esac ;;
+    esac
   fi
   if [[ "$at" == "/" ]]; then
-    [[ "${3:-}" != strict && "$above" == *$'\n=/\n'* ]]
-    return
+    [[ "${3:-}" != strict ]] || return 1
+    case "$above" in *$'\n=/\n'*) return 0 ;; *) return 1 ;; esac
   fi
   at="${at%/*}"
   [[ "$_sc_under_key" != "$1:$at" ]] || return "$_sc_under_rc"
   _sc_under_key="$1:$at"
   _sc_under_rc=0
-  [[ "$above" == *$'\n=/\n'* ]] && return 0
+  case "$above" in *$'\n=/\n'*) return 0 ;; esac
   while [[ -n "$at" ]]; do
     parent="${at%/*}"
-    if [[ "$above" == *$'\n'"${parent:-/}"$'\n'* ]]; then
-      case "${!set}" in *$'\n'"$at"$'\n'*) return 0 ;; esac
-    fi
+    case "$above" in *$'\n'"${parent:-/}"$'\n'*)
+      case "${!set}" in *$'\n'"$at"$'\n'*) return 0 ;; esac ;;
+    esac
     at="$parent"
   done
   _sc_under_rc=1
@@ -2695,8 +2702,8 @@ profile_begin() {
   _sc_profile=""
 }
 profile_trim() {
-  while [[ "$_sc_profile" == *$'\n' ]]; do
-    _sc_profile="${_sc_profile%$'\n'}"
+  while :; do
+    case "$_sc_profile" in *$'\n') _sc_profile="${_sc_profile%$'\n'}" ;; *) break ;; esac
   done
 }
 
@@ -3098,10 +3105,12 @@ parse_keep_env() {
   local name existing found pattern
   [[ -n "$raw" ]] || { error "--keep-env requires at least one variable name"; return 1; }
   # read consumes one line only; a newline would silently truncate the list.
-  if [[ "$raw" == *$'\n'* || "$raw" == *$'\r'* ]]; then
-    error "invalid --keep-env list: contains a line break"
-    return 1
-  fi
+  case "$raw" in
+    *$'\n'*|*$'\r'*)
+      error "invalid --keep-env list: contains a line break"
+      return 1
+      ;;
+  esac
   # An empty entry (leading comma, trailing comma, or double comma) is
   # refused from the raw value: read drops a trailing empty field, so field
   # splitting alone would accept `NAME,`.
@@ -3760,7 +3769,7 @@ _sc_block_spellings_end=()
 _sc_spellings_from=""
 _sc_spellings_end=""
 macos_block_spellings() {
-  local index="$1" joined
+  local index="$1" joined first
   _sc_spellings_from="${_sc_block_spellings_from[$index]:-}"
   if [[ -n "$_sc_spellings_from" ]]; then
     _sc_spellings_end="${_sc_block_spellings_end[$index]}"
@@ -3768,11 +3777,11 @@ macos_block_spellings() {
   fi
   _sc_spellings_from=${#_sc_block_spellings[@]}
   joined="${ALL_BLOCKED_SPELLINGS[$index]:-}"
-  [[ -n "$joined" ]] || joined="${ALL_BLOCKED[$index]:-}"
-  while [[ -n "$joined" ]]; do
-    [[ -n "${joined%%$'\n'*}" ]] && _sc_block_spellings+=("${joined%%$'\n'*}")
-    [[ "$joined" == *$'\n'* ]] || break
-    joined="${joined#*$'\n'}"
+  [[ -n "${joined:+1}" ]] || joined="${ALL_BLOCKED[$index]:-}"
+  while [[ -n "${joined:+1}" ]]; do
+    first="${joined%%$'\n'*}"
+    [[ -z "$first" ]] || _sc_block_spellings+=("$first")
+    case "$joined" in *$'\n'*) joined="${joined#*$'\n'}" ;; *) break ;; esac
   done
   _sc_spellings_end=${#_sc_block_spellings[@]}
   _sc_block_spellings_from[index]="$_sc_spellings_from"
@@ -3788,7 +3797,7 @@ _path_same_or_under() {
 _sc_spellings_set="" _sc_spellings_above=""
 macos_all_spellings() {
   local i
-  [[ -z "$_sc_spellings_set" ]] || return 0
+  [[ -z "${_sc_spellings_set:+1}" ]] || return 0
   for i in "${!ALL_BLOCKED[@]}"; do
     [[ -z "${ALL_BLOCKED[$i]}" ]] || macos_block_spellings "$i"
   done
@@ -3822,7 +3831,7 @@ emit_macos_block_deny() {
   fi
   # A block is denied again after each group of grants that could reopen it.
   # Its rule is the same each time.
-  if [[ -n "${_sc_block_deny_rules[index * 2 + exempt]:-}" ]]; then
+  if [[ -n "${_sc_block_deny_rules[index * 2 + exempt]:+1}" ]]; then
     _sc_profile+="${_sc_block_deny_rules[index * 2 + exempt]}"
     return 0
   fi
@@ -3836,10 +3845,9 @@ emit_macos_block_deny() {
   local inside=0 inside_ro=0
   for ((k=_sc_spellings_from; k<_sc_spellings_end; k++)); do
     spelling="${_sc_block_spellings[$k]}"
-    [[ "$_sc_allowed_above" != *$'\n'"$spelling"$'\n'* ]] || inside=1
-    if [[ "$_sc_allowed_ro_above" == *$'\n'"$spelling"$'\n'* ]] || path_is_under allowed_ro "$spelling"; then
-      inside_ro=1
-    fi
+    case "$_sc_allowed_above" in *$'\n'"$spelling"$'\n'*) inside=1 ;; esac
+    case "$_sc_allowed_ro_above" in *$'\n'"$spelling"$'\n'*) inside_ro=1 ;; esac
+    ! path_is_under allowed_ro "$spelling" || inside_ro=1
   done
   for dir in ${ALL_ALLOWED[@]+"${ALL_ALLOWED[@]}"}; do
     [[ "$inside" -eq 1 ]] || break
@@ -3875,19 +3883,19 @@ emit_macos_block_deny() {
   done
   # Staged grants carve out data access only. Keep execution blocked even
   # when the name matches a writable regular file or staging sibling.
-  if [[ -n "$staged" ]]; then
+  if [[ -n "${staged:+1}" ]]; then
     operations=('file-read* file-write*' process-exec)
   fi
   for operation in "${operations[@]}"; do
     text+="(deny ${operation}"$'\n'
-    if [[ -n "$conditions$staged" ]]; then
+    if [[ -n "${conditions:+1}${staged:+1}" ]]; then
       text+=$'  (require-all\n    (require-any\n'
     fi
     for ((k=_sc_spellings_from; k<_sc_spellings_end; k++)); do
       sbpl_escape "${_sc_block_spellings[$k]}" || true
       text+="  (subpath \"${_sc_sbpl}\")"$'\n'
     done
-    if [[ -n "$conditions$staged" ]]; then
+    if [[ -n "${conditions:+1}${staged:+1}" ]]; then
       text+=$'    )\n'"$conditions"
       [[ "$operation" == process-exec ]] || text+="$staged"
       text+=$'  )\n'
@@ -4924,7 +4932,7 @@ append_bwrap_readonly_policy() {
   for path in "${grants[@]}"; do
     [[ -e "$path" ]] || continue
     BWRAP_ARGS+=(--ro-bind "$path" "$path")
-    [[ "$above" == *$'\n'"$path"$'\n'* ]] || continue
+    case "$above" in *$'\n'"$path"$'\n'*) ;; *) continue ;; esac
     for i in "${!ALL_BLOCKED[@]}"; do
       bdir="${_sc_block_mounts[$i]-}"
       [[ "$bdir" == "${path%/}/"* && "$bdir" != "$path" && -e "$bdir" ]] || continue
@@ -5328,16 +5336,18 @@ write_account_record() {
   # dropped instead of vanishing into the orphaned original.
   local _sink_now
   _sink_now="$(sink_identity "$_account_file")" || true
-  if [[ "$_sink_now" != "$_SCODE_ACCOUNT_SINK" ]]; then
-    # The last line is the sink, the ones before it are its directories.
-    case "$_sink_now" in
-      "${_SCODE_ACCOUNT_SINK%$'\n'*}"|"${_SCODE_ACCOUNT_SINK%$'\n'*}"$'\n'*)
-        printf 'scode: the accounting sink was replaced during the run; record dropped\n' >&2 || true
-        ;;
-      *) printf 'scode: a directory on the accounting sink path changed during the run; record dropped\n' >&2 || true ;;
-    esac
-    return 0
-  fi
+  # The last line is the sink, the ones before it are its directories.
+  case "$_sink_now" in
+    "$_SCODE_ACCOUNT_SINK") ;;
+    "${_SCODE_ACCOUNT_SINK%$'\n'*}"|"${_SCODE_ACCOUNT_SINK%$'\n'*}"$'\n'*)
+      printf 'scode: the accounting sink was replaced during the run; record dropped\n' >&2 || true
+      return 0
+      ;;
+    *)
+      printf 'scode: a directory on the accounting sink path changed during the run; record dropped\n' >&2 || true
+      return 0
+      ;;
+  esac
   local _now _dur _bytes _reason _path_json _id_json _du_out _du_rc _platform
   _now="$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null)" || _now="$(date +%s)"
   [[ -n "$_now" ]] || _now="unknown"
@@ -6023,9 +6033,11 @@ if [[ -f "${PROJECT_CONFIG_FILE}" ]]; then
   fi
   # Two lines, "<inode> <owner> <links> <size>": the path, then the descriptor.
   _project_cfg_stat=`stat_fields '%i %u %h %s' '%i %u %l %z' "$PROJECT_CONFIG_FILE" /dev/fd/8` || _project_cfg_stat=""
-  _project_cfg_fd_stat="${_project_cfg_stat#*$'\n'}"
+  # Without a second line the descriptor's part is empty, which is refused.
+  _project_cfg_fd_stat=""
+  case "$_project_cfg_stat" in *$'\n'*) _project_cfg_fd_stat="${_project_cfg_stat#*$'\n'}" ;; esac
   realpath_var "$PROJECT_CONFIG_FILE"
-  if [[ "$_project_cfg_stat" != *$'\n'* || "${_project_cfg_stat%% *}" != "${_project_cfg_fd_stat%% *}" || \
+  if [[ "${_project_cfg_stat%% *}" != "${_project_cfg_fd_stat%% *}" || \
         "$_project_cfg_fd_stat" != *" ${UID} 1 "* || \
         "$_sc_realpath" != "$PROJECT_CONFIG_FILE" ]]; then
     exec 8<&-
@@ -7393,7 +7405,7 @@ if [[ -n "$_scode_net_proxy_port" || -n "$_scode_net_proxy_socket" ]]; then
       exit 1
     fi
     _scode_net_relay_source="$(cat "${SCODE_LIB_DIR}/net-relay.py" 2>/dev/null)" || _scode_net_relay_source=""
-    if [[ -z "$_scode_net_relay_source" ]]; then
+    if [[ -z "${_scode_net_relay_source:+1}" ]]; then
       error "--net-proxy-port cannot read scode's net-relay.py helper: ${SCODE_LIB_DIR}/net-relay.py"
       exit 1
     fi
@@ -7640,7 +7652,7 @@ build_macos_profile() {
     exit 1
   fi
   profile_trim
-  [[ -z "$_sc_profile" ]] || _sc_sections+=("$_sc_profile")
+  [[ -z "${_sc_profile:+1}" ]] || _sc_sections+=("$_sc_profile")
   _caller_ifs="$IFS"
   IFS=$'\n'
   _sc_profile="${_sc_sections[*]}"
@@ -7754,7 +7766,7 @@ elif [[ "$PLATFORM" == "linux" ]]; then
   # The interpreter rewrites a C locale to LC_CTYPE=C.UTF-8 at startup
   # (PEP 538); the helper gets the caller's LC_CTYPE state and restores it
   # before it executes the command.
-  if [[ -n "$_scode_net_relay_source" ]]; then
+  if [[ -n "${_scode_net_relay_source:+1}" ]]; then
     if [[ -n "${LC_CTYPE+1}" ]]; then _scode_lc_ctype="set:${LC_CTYPE}"; else _scode_lc_ctype="unset"; fi
     COMMAND=(/usr/bin/python3 -I -c "$_scode_net_relay_source" "$_scode_net_proxy_port" "$_scode_net_proxy_socket" "$_scode_lc_ctype" -- "${COMMAND[@]}")
   fi
