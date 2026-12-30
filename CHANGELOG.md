@@ -7,6 +7,61 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-30
+
+Options, exit codes, the macOS profile, and the bubblewrap arguments are the
+same as in 0.7.3. They were compared byte for byte over about 800 fixed and
+1,800 random combinations of options, configurations, and home layouts.
+
+### Changed
+
+- A launch starts far fewer processes. In default mode on Linux it was 58
+  processes and is now 7, bubblewrap and the command included; on macOS it was
+  about 180 and is now 5. Paths are resolved with one `realpath`, and the
+  profile is built without subshells. In default mode the time of a whole
+  run of a trivial command fell from 0.30 s to 0.06 s on macOS and from
+  0.35 s to 0.17 s on Linux.
+- `--version` and `--help` as the first option answer before any setup and
+  start no process. They now also work when `HOME` is unusable.
+- 200 `--allow` or `--allow-ro` grants start no more processes than two. On
+  Linux 200 read-only grants took 3.8 s and take 0.8 s, half of it in
+  bubblewrap, which mounts each of them.
+- `/usr/bin/perl` restores the signals of the command, and `/usr/bin/python3`
+  is the fallback; it was the other way around. Perl starts faster, and on a
+  Mac without the developer tools `/usr/bin/python3` asks to install them.
+- macOS strict mode checks the process-identification interface beside the
+  command instead of before it. If that check fails, it is made once more
+  after the command. The warning that detached descendants may survive appears
+  at the end of the run. As before, nothing is signaled unless a check passed.
+- The macOS account home comes from the account database through Bash instead
+  of `dscl`. For a network account it is now found, so a run with another
+  `HOME` blocks the account's real home too.
+- The host platform comes from the shell's own build, no longer from `OSTYPE`,
+  which the environment could set to hide the account home.
+
+### Fixed
+
+- On macOS the command no longer receives `MANPATH` and
+  `__CF_USER_TEXT_ENCODING` values that starting `python3` had added, and an
+  exported `PROFILE` of the caller keeps its value. It held the whole sandbox
+  profile before.
+- A configuration file with one line of 1 MB, which a repository can bring as
+  `.scode.yaml`, delayed a launch by about a minute. It no longer does.
+- On a slow Mac a strict run could lose its descendant teardown because the
+  check before the launch timed out after 2 s. The rules are now always in the
+  profile, and the check runs beside the command and waits until its probe
+  says that it runs.
+- A teardown helper that cannot be read is reported like a missing one.
+- The macOS strict teardown no longer passes the caller's `DEVELOPER_DIR` to
+  `/usr/bin/python3`, which runs code from the directory it names.
+
+### Added
+
+- `make launch-gate` checks the 1 s limit for the time before the command and,
+  with `PARALLEL_LAUNCHES=200`, that 200 launches at once all start without
+  waiting for each other. `make policy-compare` compares the generated rules
+  with the last release. Tests fix the number of processes.
+
 ## [0.7.3] - 2026-12-24
 
 ### Fixed

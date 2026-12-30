@@ -62,7 +62,7 @@ TERM 143, and QUIT 131. An engine that handles a signal can choose another
 status. Logging failure and scode's own QUIT handling are exceptions to
 preserving that status.
 
-The launcher uses system Python, then system Perl, to restore SIGINT,
+The launcher uses system Perl, then system Python, to restore SIGINT,
 SIGQUIT, SIGPIPE, and SIGXFSZ dispositions before exec. Without both
 interpreters it warns and preserves inherited ignored dispositions, including
 loss of a queued launch-window INT. SIGPIPE normally gives 141 for a

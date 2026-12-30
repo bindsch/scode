@@ -1175,3 +1175,13 @@ YAML
   [ "$status" -ne 0 ]
   [[ "$output" == *"grok defense refuses --keep-env"* ]]
 }
+
+@test "config with one very long line does not delay the launch" {
+  local cfg="$TEST_PROJECT/long.yaml"
+  head -c 1000000 /dev/zero | tr '\0' '#' > "$cfg"
+  # It took a minute; the limit is wide because the host may be busy.
+  SECONDS=0
+  run "$SCODE" --dry-run --config "$cfg" -C "$TEST_PROJECT" -- true
+  [ "$status" -eq 0 ]
+  [ "$SECONDS" -lt 20 ]
+}

@@ -33,6 +33,19 @@ tests executing. Linux CI enables user namespaces and probes bubblewrap.
 Record revision, platform/architecture, engine/OS versions, command, exit code,
 test totals, and skip reasons. Compare totals with the previous run.
 
+## Launch cost and unchanged rules
+
+`test/27_launch_cost.bats` fixes the number of processes a launch starts. A
+process costs seconds on a machine that is slow to start one, so launch code
+returns values in variables (`_sc_...`) instead of command substitutions, and
+resolves all paths with one `realpath`. A variable the launcher sets keeps the
+caller's export, so a new global needs the `_sc_` prefix.
+
+`test/28_policy_unchanged.bats` compares a part of the cases in
+`test/policy_compare.py` with the release in `test/reference`;
+`make policy-compare` runs all of them. `make launch-gate` measures the time
+before the command starts. Both leave their files in `scratch/`.
+
 ## Coverage
 
 `make coverage` collects this platform's shell report under

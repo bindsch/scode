@@ -41,10 +41,24 @@ def probe():
     process = Mock(pid=123)
     process.poll.return_value = None
     with contextlib.ExitStack() as stack:
-        stack.enter_context(patch.object(Path, 'touch'))
         stack.enter_context(patch.object(helper.subprocess, 'Popen', return_value=process))
+        started = stack.enter_context(patch.object(helper, 'wait_started', return_value=False))
+        # A probe that never ran proves nothing, and neither does one that the
+        # interface does not recognize once it runs. No second look.
+        for runs, message in ((False, 'the probe did not start'), (True, 'sandbox_check cannot identify the probe')):
+            started.return_value = runs
+            api.fingerprint.side_effect = [(0, 0)]
+            try:
+                helper.verify(api, Path('/unused'))
+            except RuntimeError as exc:
+                assert str(exc) == message, str(exc)
+            else:
+                raise AssertionError('proof without a working probe')
+        process.kill.reset_mock()
+        process.wait.reset_mock()
+        api.fingerprint.side_effect = [(1, 0), (0, 0)]
         try:
-            helper.prepare(api, Path('/unused'))
+            helper.verify(api, Path('/unused'))
         except RuntimeError as exc:
             assert str(exc) == 'live process generation was rejected', str(exc)
         else:
@@ -52,6 +66,27 @@ def probe():
     api.send.assert_not_called()
     process.kill.assert_called_once()
     process.wait.assert_called_once()
+    # The proof comes first: without it nothing is signaled.
+    api.reset_mock()
+    warning = io.StringIO()
+    with patch.object(helper, 'Darwin', return_value=api), \
+            patch.object(helper, 'verify', side_effect=RuntimeError('no proof')), \
+            patch.object(helper.sys, 'argv', ['helper', 'cleanup', '/unused']), contextlib.redirect_stderr(warning):
+        assert helper.main() == 1
+    api.send.assert_not_called()
+    api.members.assert_not_called()
+    assert 'no proof' in warning.getvalue()
+    # Beside the command the proof signals nobody but its probe. A sweep that
+    # has it does not depend on a second one, which the processes left by the
+    # command could slow down until it fails.
+    for mode, calls in (('prove', ['verify']), ('proved', ['cleanup']), ('cleanup', ['verify', 'cleanup'])):
+        seen = []
+        with patch.object(helper, 'Darwin', return_value=api), \
+                patch.object(helper, 'verify', side_effect=lambda *_: seen.append('verify')), \
+                patch.object(helper, 'cleanup', side_effect=lambda *_: seen.append('cleanup')), \
+                patch.object(helper.sys, 'argv', ['helper', mode, '/unused']):
+            assert helper.main() == 0
+        assert seen == calls, (mode, seen)
     print('probe: stale ESRCH alone cannot pass; live token must work')
 
 
@@ -81,7 +116,7 @@ def signal_errors():
         api.fingerprint = Mock(return_value=(0, 0))
         api.members = Mock(side_effect=lambda directory: list(members))
         warning = io.StringIO()
-        with patch.object(helper, 'Darwin', return_value=api), \
+        with patch.object(helper, 'Darwin', return_value=api), patch.object(helper, 'verify'), \
                 patch.object(helper.sys, 'argv', ['helper', 'cleanup', '/unused']), \
                 patch.object(helper.time, 'monotonic', side_effect=itertools.count()), \
                 patch.object(helper, 'SWEEP_SECONDS', 10 ** 6), \
@@ -150,7 +185,7 @@ def other_user():
     real_fingerprint = {4242: (1, 0)}
     api.fingerprint = Mock(side_effect=lambda pid, directory: real_fingerprint.get(pid, (0, 0)))
     warning = io.StringIO()
-    with patch.object(helper, 'Darwin', return_value=api), \
+    with patch.object(helper, 'Darwin', return_value=api), patch.object(helper, 'verify'), \
             patch.object(helper.sys, 'argv', ['helper', 'cleanup', '/unused']), \
             patch.object(helper.time, 'monotonic', side_effect=itertools.count()), \
             patch.object(helper, 'SWEEP_SECONDS', 10 ** 6), \
@@ -224,7 +259,7 @@ def sweep_deadline():
 
     api = quiet_api(helper, slow_pass)
     warning = io.StringIO()
-    with patch.object(helper, 'Darwin', return_value=api), \
+    with patch.object(helper, 'Darwin', return_value=api), patch.object(helper, 'verify'), \
             patch.object(helper.sys, 'argv', ['helper', 'cleanup', '/unused']), \
             patch.object(helper.time, 'monotonic', clock), \
             patch.object(helper.time, 'sleep'), contextlib.redirect_stderr(warning):

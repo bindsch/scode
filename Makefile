@@ -25,7 +25,7 @@ SHELL_COVERAGE_MIN ?= 80
 # the default 0 only reports the number.
 COVERAGE_SINGLE_MIN ?= 0
 
-.PHONY: install uninstall check-prefix check-node test test-js lint coverage coverage-gate release-pins check-pins
+.PHONY: install uninstall check-prefix check-node test test-js lint coverage coverage-gate release-pins check-pins policy-compare launch-gate
 
 check-prefix:
 	@case '$(PREFIX)' in \
@@ -69,6 +69,23 @@ test-js: check-node
 
 test: lint test-js
 	bats test/
+
+# Every fixed case and RANDOM_CASES random ones against the launcher in
+# test/reference; `make test` runs a part of the fixed ones. The working files
+# stay in the ignored scratch directory.
+RANDOM_CASES ?= 300
+RANDOM_SEED ?= 1
+policy-compare:
+	@mkdir -p scratch
+	/usr/bin/python3 -I test/policy_compare.py test/reference/scode-*.gz scode \
+		"$$(mktemp -d scratch/policy.XXXXXX)" 1 "$(RANDOM_CASES)" "$(RANDOM_SEED)"
+
+# scode's own time before the command: at most 1 s. PARALLEL_LAUNCHES=200 adds
+# the launches at once; run that on Linux, never on a machine someone works on.
+PARALLEL_LAUNCHES ?= 0
+launch-gate:
+	@mkdir -p scratch
+	/usr/bin/python3 -I scripts/launch-gate.py scode "$$(mktemp -d scratch/launch.XXXXXX)" "$(PARALLEL_LAUNCHES)"
 
 # Collect coverage on this platform: kcov for the shell (the report lands in
 # coverage/shell-<platform>.cobertura.xml, beside a .source-sha256 sidecar

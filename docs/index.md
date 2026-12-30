@@ -28,6 +28,7 @@ for an installed release, subject to the historical corrections in that changelo
 
 ## Contributors
 
+- [Requirements: binding for every change](REQUIREMENTS.md)
 - [Development and verification](development.md)
 - [Release procedure](releases.md)
 - [Optional hooks](../HOOKS.md)

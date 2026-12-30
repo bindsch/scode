@@ -9,6 +9,267 @@
 
 set -euo pipefail
 
+readonly PROGRAM_NAME="scode"
+readonly PROGRAM_VERSION="0.8.0"
+
+# Known harnesses (for shortcut detection). `agy` is Google's Antigravity CLI,
+# which shares the Gemini CLI root. The Cursor Agent's alias `agent` is
+# deliberately absent: the name is too generic (any repository can ship a
+# script called agent), and the launcher's own name — cursor-agent, the name
+# codemux launches it under — is already listed.
+readonly KNOWN_HARNESSES=(
+  opencode claude codex goose gemini agy droid qwen codemux pi
+  aider amp crush cursor-agent copilot cn kimi
+  openhands cline kiro-cli auggie grok
+)
+
+# Print standard input without a process.
+print_help_text() {
+  local text=""
+  IFS= read -r -d '' text || true
+  printf '%s' "$text"
+}
+
+usage() {
+  echo "${PROGRAM_NAME} ${PROGRAM_VERSION}"
+  print_help_text <<'EOF'
+Safe sandbox wrapper for AI coding harnesses.
+
+Usage:
+  scode [options] [--] <command> [args...]
+  scode [options] <harness> [args...]       # shortcut for known harnesses
+  scode                                     # defaults to: opencode
+  scode audit [--watch|-w] <logfile>          # parse denial log, suggest --allow flags
+
+Options:
+  -h, --help          Show this help and exit
+  -V, --version       Show version and exit
+  -n, --no-net        Disable network access inside the sandbox
+  --net-proxy-port PORT
+                      With network off: leave loopback TCP port PORT reachable
+                      (macOS: the host's port; Linux: relayed to --net-proxy-socket)
+  --net-proxy-socket PATH
+                      Linux, with --net-proxy-port: the Unix socket the port relays to
+  -C, --cwd DIR       Project/working directory (default: $PWD; singleton)
+  --ro                Mount project directory read-only
+  --rw                Mount project directory read-write (default)
+  --block PATH        Block access to a path (directory or file; can be repeated)
+  --allow PATH        Request recursive access (subject to policy precedence; repeatable)
+  --allow-ro PATH     Grant recursive read/exec access, never writes (repeatable)
+  --allow-staged PATH Grant read-write to a file and .tmp.<8 hex digits> siblings
+                      (repeatable; macOS only, since 0.6.8)
+  --strict            Deny-default; project, system, scratch, and detected harness grants
+  --trust LEVEL       Named trust preset: trusted, standard, untrusted (singleton)
+  --config FILE       Use FILE as config (default: ~/.config/scode/sandbox.yaml; singleton)
+  --scrub-env         Scrub sensitive env vars (API keys, tokens) before exec
+  --keep-env NAMES    Exempt comma-separated env var names from --scrub-env
+                      (repeatable; names only, no patterns)
+  --no-credential-sync
+                      Compatibility no-op for 0.6.8. scode never reads,
+                      copies, changes, or checks a harness login.
+  --login-store       Opt in to macOS claude/agy login-store access (default: off)
+  --no-login-store    Suppress login-store grants; wins over --login-store.
+                      Without an applied grant, keychain services are denied
+  --log FILE          Replace FILE with stderr capture (creates parent dirs; singleton)
+  --dry-run           Print sandbox profile/command without executing
+
+Path Semantics:
+  Relative paths for --block/--allow/--allow-ro/--allow-staged and config lists resolve
+  against the project directory (--cwd, or $PWD by default).
+  --allow and --allow-ro are recursive; --allow-staged is bounded to files.
+  Staged base symlinks are refused; matching ignores case in the whole staged path.
+  CLI blocks beat config allows; CLI allows can make
+  exceptions. Grok blocks, project read-only, and privilege masks remain final.
+  Relative --config/--log paths use the invoking directory.
+  Options stop at the command. Use separate values, not --option=value or
+  bundled short flags. Repeated --ro/--rw use the last value.
+  Full precedence and platform differences: docs/policy.md.
+
+Known Harnesses (can be used directly without --):
+EOF
+  local harness harness_list=""
+  for harness in "${KNOWN_HARNESSES[@]}"; do
+    harness_list+="${harness}, "
+  done
+  echo "  ${harness_list%, }"
+  echo ""
+  echo "  A standalone binary named 'agent' is unknown. A symlink that resolves"
+  echo "  to cursor-agent is recognized after executable canonicalization."
+  print_help_text <<'EOF'
+
+Default Protections:
+  The following paths are blocked by default:
+    Personal media, documents, downloads, and shell/database histories
+    ~/.ssh, ~/.gnupg, ~/.pki, cloud/container/IaC credentials
+    Password managers, browser profiles, keyrings, and package tokens
+    ~/.npmrc, ~/.netrc, ~/.git-credentials, ~/.pypirc
+    ~/.config/gh, ~/.config/glab-cli, ~/.huggingface
+    ~/Library (macOS; claude/agy login-store exceptions described below)
+    Additional Linux-specific blocks (browser profiles, keyrings, etc.)
+
+  Use --allow to override specific defaults:
+    scode --allow ~/Documents claude
+
+Config File:
+  ~/.config/scode/sandbox.yaml
+
+  Scalar options (applied unless overridden by CLI flags):
+    net: off             # same as --no-net
+    fs_mode: ro          # same as --ro
+    strict: true         # same as --strict
+    scrub_env: true      # same as --scrub-env
+    login_store: false   # user config only; true opts in like --login-store
+    no_login_store: true # wins over CLI/user opt-in, including in project config
+    grok_defense: true   # harden Grok collection + block repo history/secrets
+
+  Example:
+    strict: true
+    scrub_env: true
+    blocked:
+      - ~/.aws
+      - ~/.gnupg
+    allowed_ro:
+      - ~/reference-data
+    allowed_staged:      # macOS only; exact base plus bounded staging siblings
+      - /store/state.json
+
+Environment:
+  SCODE_CONFIG       Path to config file (default: ~/.config/scode/sandbox.yaml)
+  SCODE_NET          "on" (default) or "off"
+  SCODE_FS_MODE      "rw" (default) or "ro"
+  SCODE_ACCOUNT_FILE Append one JSON line at exit with per-run scratch usage
+                     (KiB, duration, exit code); parent dir must exist; a
+                     relative path resolves against the invoking directory
+  SCODE_ACCOUNT_ID   Correlation token (letters, digits, . _ : -; at most
+                     128 characters) recorded in the account line; neither
+                     variable is passed to the sandboxed child
+
+Platform Support:
+  macOS:  Uses sandbox-exec (built-in)
+  Linux:  Uses bubblewrap (bwrap). Install:
+            apt install bubblewrap    # Debian/Ubuntu
+            dnf install bubblewrap    # Fedora/RHEL
+
+Examples:
+  scode opencode                     # run opencode in sandbox
+  scode claude                       # run claude in sandbox
+  scode codemux tui -a claude        # run codemux with claude adapter
+  scode -- npm test                  # run any command in sandbox
+  scode --ro claude                  # read-only project
+  scode --allow ~/Documents claude   # unblock ~/Documents
+  scode -n claude                    # no network access
+  scode --strict claude              # deny-default; ~/.claude stays read-write
+  scode --trust untrusted claude     # restrictive preset; no harness-state auto-allow
+  scode --trust trusted claude       # minimal sandbox (rw, net on)
+  scode --scrub-env claude           # scrub API keys from env
+  scode --log session.log claude     # capture stderr; replaces session.log
+  scode audit session.log            # parse denials, suggest --allow flags
+
+Strict Mode Auto-Allow:
+  When --strict detects a known harness, it automatically allows read-write access to:
+    - The harness config/state paths (e.g. ~/.claude for claude)
+  Write access is required: harnesses keep their state there, and most rotate
+  their own credential in place. macOS login-store access is off by default.
+  --login-store or user login_store: true opts in for normal and strict claude/agy
+  runs: ~/Library/Keychains is read-write so the harness can refresh its own item;
+  ~/Library/Preferences/com.apple.security.plist is read-only when it exists.
+  The invoked name must be claude or agy (optionally .exe), or Claude Code's
+  native-installer file claude/versions/<version> itself, resolving to a regular
+  executable outside the project. Version-number targets qualify; interpreter
+  entry scripts and shell -c wrappers do not. Both modes report granted paths.
+  Every process in that sandbox can read Keychain items whose access list trusts
+  /usr/bin/security without a dialog: the harness login including its refresh
+  token, and tokens other tools stored through security (e.g. a GitHub CLI token).
+  It can read and copy out login.keychain-db, encrypted under the account's login
+  password, which can then be attacked offline. It can create, modify or delete
+  files in the keychain directory. It cannot change the default keychain or search
+  list through the read-only preference file. Other Library paths remain blocked.
+  scode never reads or copies a login. The harness uses one login store, so scode
+  cannot create a stale refresh-token copy. Existing copies are left alone.
+  --no-login-store (config: no_login_store: true), an overlapping --block, or
+  --trust untrusted suppresses the grant, even after opt-in. Project login_store
+  cannot enable it. Without access, the harness cannot use a Keychain login.
+  A sandboxed claude on macOS falls back to ~/.claude/.credentials.json if one
+  exists and is accessible; scode does not inspect that file.
+  Keychain services: unless the grant is applied and
+  ~/Library/Keychains/login.keychain-db exists as a file under the sandbox HOME,
+  the grant is not made and every macOS profile ends with a deny of Mach lookups
+  for com.apple.authd, com.apple.security.agent,
+  com.apple.security.agent.login, com.apple.security.authhost, and
+  com.apple.securityd.xpc, and with a deny of the login keychain
+  directories. No authorization session can then be made, so the dialog for
+  a missing default keychain cannot be requested. This holds for every
+  command, in every mode. com.apple.SecurityServer stays reachable, because
+  programs load the system root certificates through it. An --allow of the
+  Keychains directory has no effect without the grant: that final deny
+  overrides it, so the files never come with the daemon that decrypts their
+  items.
+  See docs/security.md for the exposure and precedence.
+  Detection does not certify authentication compatibility.
+  Use --block to suppress a specific auto-allow (e.g. --block ~/.claude).
+  --trust untrusted disables harness-state and Keychain auto-allows entirely.
+
+Trust Presets:
+  --trust trusted      Minimal sandbox: rw, network on, no strict, no scrub-env.
+                       Overrides config-level settings for these four values.
+  --trust standard     Default behavior (same as no --trust flag).
+  --trust untrusted    --strict + --no-net + --scrub-env + --ro, without automatic
+                       harness grants. Overrides config scalars;
+                       config allows and the project grant still apply.
+  Explicit flags (--rw, --strict, etc.) override --trust settings.
+
+Project Config:
+  .scode.yaml in the project root (--cwd directory) is loaded with lower
+  priority than the user config. It may only tighten the policy; project
+  allowed paths and permissive scalar values are ignored.
+
+Audit Subcommand:
+  scode audit <logfile>
+  scode audit --watch <logfile>
+  Parses denial patterns from --log output and categorizes paths against the
+  effective blocked list recorded in the log. Suggests --allow flags for
+  default/platform blocks; custom policy blocks (--block, config, project)
+  are labeled separately with no --allow suggestion. Falls back to built-in
+  defaults for logs without blocked metadata.
+  With --watch (-w), tails the log file and prints new denials in real-time.
+
+Browser Support:
+  scode automatically prevents double-sandboxing by exporting:
+    SCODE_SANDBOXED=1              - signals tools they're inside scode
+    ELECTRON_DISABLE_SANDBOX=1     - disables Electron's sandbox
+    PLAYWRIGHT_MCP_NO_SANDBOX=1    - disables Playwright MCP's sandbox
+    CHROMIUM_FLAGS="--no-sandbox"  - disables Chrome/Chromium's sandbox
+
+  For Puppeteer and Playwright library usage, scode injects a Node.js
+  preload module (via NODE_OPTIONS) that patches child_process.spawn,
+  spawnSync, exec, execSync, execFile, and execFileSync to automatically
+  add --no-sandbox when launching Chromium binaries.
+  A compromised renderer therefore inherits everything the outer scode policy
+  permits. Minimize explicit allows and use --trust untrusted for hostile input.
+
+  Chrome/Playwright also need --no-sandbox for sandbox-exec (nested sandbox).
+  For Claude Code with Playwright plugin, create .mcp.json in project root:
+    {
+      "mcpServers": {
+        "playwright": {
+          "command": "npx",
+          "args": ["@playwright/mcp@0.0.78", "--no-sandbox"]
+        }
+      }
+    }
+EOF
+}
+
+version() {
+  echo "${PROGRAM_NAME} ${PROGRAM_VERSION}"
+}
+
+# Both answers need nothing below: no HOME, no platform, no process.
+case "${1:-}" in
+  -h|--help) usage; exit 0 ;;
+  -V|--version) version; exit 0 ;;
+esac
+
 readonly SCODE_CALLER_PATH="${PATH:-}"
 readonly SCODE_CALLER_SSH_AUTH_SOCK="${SSH_AUTH_SOCK:-}"
 PATH="/usr/bin:/bin:/usr/sbin:/sbin"
@@ -22,16 +283,64 @@ if [[ -z "${HOME:-}" || "$HOME" != /* || "$HOME" == "/" || ! -d "$HOME" || ! -O 
   printf 'scode: unsafe HOME (expected an absolute, user-owned directory other than /)\n' >&2
   exit 1
 fi
-HOME="$(cd -P "$HOME" && pwd -P)"
+
+# True for an absolute path without a link or an empty, ".", or ".."
+# component. _sc_physical_home is HOME once it is known to be such a path.
+_sc_physical_home=""
+path_has_no_links() {
+  local rest="${1#/}" prefix=""
+  case "$1" in
+    /|*//*|*/./*|*/../*|*/.|*/..|*/) return 1 ;;
+    "${_sc_physical_home:-//}"/*)
+      prefix="$_sc_physical_home"
+      rest="${1#"$prefix"/}"
+      ;;
+    /*) ;;
+    *) return 1 ;;
+  esac
+  while :; do
+    prefix+="/${rest%%/*}"
+    [[ -L "$prefix" ]] && return 1
+    [[ "$rest" == */* ]] || return 0
+    rest="${rest#*/}"
+  done
+}
+
+# physical_directory DIR sets _sc_physical_directory to what `cd -P DIR; pwd -P`
+# prints. An absolute name without a link or an empty, ".", or ".." component
+# is its own physical name, so the usual case starts no process.
+_sc_physical_directory=""
+physical_directory() {
+  _sc_physical_directory="$1"
+  [[ -x "$1" ]] && path_has_no_links "$1" && return 0
+  _sc_physical_directory="$(cd -P "$1" && pwd -P)"
+}
+physical_directory "$HOME"
+HOME="$_sc_physical_directory"
 export HOME
+path_has_no_links "$HOME" && _sc_physical_home="$HOME"
+
+# The host this Bash was built for. BASH_VERSINFO is set by the shell itself;
+# OSTYPE and MACHTYPE keep a value inherited from the environment.
+case "${BASH_VERSINFO[5]}" in
+  *-darwin*) readonly SCODE_HOST="darwin" ;;
+  *linux*) readonly SCODE_HOST="linux" ;;
+  *) readonly SCODE_HOST="unknown" ;;
+esac
 
 ACCOUNT_HOME=""
-case "${OSTYPE:-}" in
-  darwin*)
-    _account_home_line="$(/usr/bin/dscl . -read "/Users/$(/usr/bin/id -un)" NFSHomeDirectory 2>/dev/null || true)"
-    ACCOUNT_HOME="${_account_home_line#NFSHomeDirectory: }"
+case "$SCODE_HOST" in
+  darwin)
+    # With HOME unset, Bash expands ~ to the home of the user's account
+    # record. A failed lookup gives "/", which is refused below.
+    _caller_home="$HOME"
+    unset HOME
+    ACCOUNT_HOME=~
+    HOME="$_caller_home"
+    export HOME
+    unset _caller_home
     ;;
-  linux*)
+  linux)
     while IFS=: read -r _name _password _uid _gid _gecos _home _shell; do
       if [[ "$_uid" == "$UID" ]]; then
         ACCOUNT_HOME="$_home"
@@ -44,12 +353,11 @@ if [[ -z "$ACCOUNT_HOME" || "$ACCOUNT_HOME" != /* || "$ACCOUNT_HOME" == "/" || \
       ! -d "$ACCOUNT_HOME" || ! -O "$ACCOUNT_HOME" || "$ACCOUNT_HOME" =~ [[:cntrl:]] ]]; then
   ACCOUNT_HOME="$HOME"
 else
-  ACCOUNT_HOME="$(cd -P "$ACCOUNT_HOME" && pwd -P)"
+  physical_directory "$ACCOUNT_HOME"
+  ACCOUNT_HOME="$_sc_physical_directory"
 fi
 readonly ACCOUNT_HOME
 
-readonly PROGRAM_NAME="scode"
-readonly PROGRAM_VERSION="0.7.3"
 readonly DARWIN_STRICT_SYSTEM_PATHS=(/usr /opt /System /Library /private/var/db
   /private/var/run /private/var/select /private/etc /dev /bin /sbin /etc)
 readonly LINUX_SYSTEM_PATHS=(/usr /opt /lib /lib64 /bin /sbin /etc)
@@ -63,16 +371,6 @@ CONFIG_FILE_EXPLICIT=0
 # not report individual multiline array entries as executed. Their behavior is
 # covered through the generated-policy and environment-scrubbing tests.
 # SCODE_COVERAGE_EXCLUDE_START
-# Known harnesses (for shortcut detection). `agy` is Google's Antigravity CLI,
-# which shares the Gemini CLI root. The Cursor Agent's alias `agent` is
-# deliberately absent: the name is too generic (any repository can ship a
-# script called agent), and the launcher's own name — cursor-agent, the name
-# codemux launches it under — is already listed.
-readonly KNOWN_HARNESSES=(
-  opencode claude codex goose gemini agy droid qwen codemux pi
-  aider amp crush cursor-agent copilot cn kimi
-  openhands cline kiro-cli auggie grok
-)
 
 # Package directories identify resolved entry scripts with generic basenames.
 # Each entry is package:harness and matches a complete node_modules directory.
@@ -361,8 +659,12 @@ readonly NC='\033[0m'
 
 # Render untrusted text without allowing terminal control sequences to execute.
 # Newlines and other C0/DEL bytes are shown as escapes; ordinary UTF-8 is kept.
-terminal_escape() {
+# terminal_escape_var leaves the result in _sc_terminal_escaped.
+_sc_terminal_escaped=""
+terminal_escape_var() {
   local s="$1"
+  _sc_terminal_escaped="$s"
+  [[ "$s" == *[[:cntrl:]]* ]] || return 0
   local result="" i ch ord escaped
   for (( i=0; i<${#s}; i++ )); do
     ch="${s:i:1}"
@@ -380,33 +682,33 @@ terminal_escape() {
       *) result+="$ch" ;;
     esac
   done
-  printf '%s' "$result"
+  _sc_terminal_escaped="$result"
+}
+terminal_escape() {
+  terminal_escape_var "$1"
+  printf '%s' "$_sc_terminal_escaped"
 }
 
 # Collapse dot components in an absolute path without touching the filesystem.
 # This is required for the realpath fallback: retaining an unresolved `..`
 # would let policy comparisons disagree with the path the kernel resolves.
-_collapse_absolute_path() {
-  local input="$1"
-  local -a parts=() normalized=()
-  local part result=""
-  IFS='/' read -r -a parts <<< "$input"
-  for part in "${parts[@]}"; do
+_sc_collapsed_path=""
+collapse_absolute_path_var() {
+  local rest="$1" part result=""
+  while [[ -n "$rest" ]]; do
+    part="${rest%%/*}"
+    if [[ "$rest" == */* ]]; then rest="${rest#*/}"; else rest=""; fi
     case "$part" in
-      ""|.) continue ;;
-      ..)
-        if [[ ${normalized[0]+_} ]]; then
-          unset 'normalized[${#normalized[@]}-1]'
-          normalized=("${normalized[@]+"${normalized[@]}"}")
-        fi
-        ;;
-      *) normalized+=("$part") ;;
+      ""|.) ;;
+      ..) result="${result%/*}" ;;
+      *) result+="/${part}" ;;
     esac
   done
-  for part in "${normalized[@]+"${normalized[@]}"}"; do
-    result="${result}/${part}"
-  done
-  printf '%s\n' "${result:-/}"
+  _sc_collapsed_path="${result:-/}"
+}
+_collapse_absolute_path() {
+  collapse_absolute_path_var "$1"
+  printf '%s\n' "$_sc_collapsed_path"
 }
 
 # Portable realpath: use the system binary when available, otherwise resolve
@@ -415,37 +717,23 @@ _collapse_absolute_path() {
 # GNU coreutils `stat -f` prints *filesystem* status and exits 0, ignoring the
 # format string. A `stat -f '%i' ... || stat -c '%i' ...` chain therefore never
 # falls through on Linux: it silently returns filesystem data instead of the
-# file's inode. Detect the flavor once and dispatch on named fields so callers
-# cannot reintroduce that bug through mismatched format letters.
-if stat -c '%i' / >/dev/null 2>&1; then
-  readonly SCODE_STAT_FLAVOR="gnu"
-else
+# file's inode. Dispatch on the host: PATH holds the system directories only,
+# where macOS has the BSD tool and Linux the GNU (or a compatible) one.
+if [[ "$SCODE_HOST" == "darwin" ]]; then
   readonly SCODE_STAT_FLAVOR="bsd"
+else
+  readonly SCODE_STAT_FLAVOR="gnu"
 fi
 
-# _stat_field <inode|size|owner|owner_links> <path>
-# Prints the requested field, or nothing if it cannot be determined.
-_stat_field() {
-  local field="$1" target="$2" fmt=""
-
+# stat_fields GNU_FORMAT BSD_FORMAT PATH...
+# One process for all paths. Prints one line per path that could be read.
+stat_fields() {
+  local gnu="$1" bsd="$2"
+  shift 2
   if [[ "$SCODE_STAT_FLAVOR" == "gnu" ]]; then
-    case "$field" in
-      inode) fmt='%i' ;;
-      size) fmt='%s' ;;
-      owner) fmt='%u' ;;
-      owner_links) fmt='%u:%h' ;;
-      *) return 1 ;;
-    esac
-    stat -Lc "$fmt" "$target" 2>/dev/null || true
+    exec stat -Lc "$gnu" "$@" 2>/dev/null
   else
-    case "$field" in
-      inode) fmt='%i' ;;
-      size) fmt='%z' ;;
-      owner) fmt='%u' ;;
-      owner_links) fmt='%u:%l' ;;
-      *) return 1 ;;
-    esac
-    stat -f "$fmt" "$target" 2>/dev/null || true
+    exec stat -Lf "$bsd" "$@" 2>/dev/null
   fi
 }
 
@@ -538,22 +826,107 @@ _realpath() {
   _collapse_absolute_path "$abs"
 }
 
-# Normalize paths for policy matching: trim trailing slashes except for root.
-normalize_match_path() {
-  local p="$1"
-  if [[ -z "$p" ]]; then
-    printf '\n'
+# realpath_var PATH leaves the output of `_realpath PATH` in _sc_realpath. PATH is
+# absolute. Results are kept for the launch, so a path is resolved once.
+# On Linux an existing path without a link or a dot component is its own
+# canonical path. macOS also corrects the letter case of a name, which only
+# realpath can do. A missing path is its nearest existing directory with the
+# rest appended, as in _realpath.
+_sc_real_from=()
+_sc_real_to=()
+_sc_real_at=0
+_sc_realpath=""
+realpath_known() {
+  local count=${#_sc_real_from[@]} i
+  # Paths are usually asked for in the order they were resolved.
+  for ((i=_sc_real_at; i<count && i<_sc_real_at+2; i++)); do
+    if [[ "${_sc_real_from[$i]}" == "$1" ]]; then _sc_real_at=$i; _sc_realpath="${_sc_real_to[$i]}"; return 0; fi
+  done
+  for ((i=0; i<count; i++)); do
+    if [[ "${_sc_real_from[$i]}" == "$1" ]]; then _sc_real_at=$i; _sc_realpath="${_sc_real_to[$i]}"; return 0; fi
+  done
+  return 1
+}
+realpath_store() {
+  _sc_real_from+=("$1")
+  _sc_real_to+=("$2")
+  _sc_realpath="$2"
+}
+# Resolve PATH without realpath and store it, or fail when that is needed.
+realpath_in_shell() {
+  local path="$1" anchor suffix=""
+  if [[ -e "$path" ]]; then
+    [[ "$SCODE_HOST" != "darwin" ]] || return 1
+    path_has_no_links "$path" || return 1
+    realpath_store "$path" "$path"
     return 0
   fi
-  while [[ "$p" == //* ]]; do
-    p="/${p#//}"
+  [[ ! -L "$path" ]] || return 1
+  anchor="$path"
+  while [[ ! -e "$anchor" && "$anchor" != "/" ]]; do
+    suffix="/${anchor##*/}${suffix}"
+    anchor="${anchor%/*}"
+    [[ -z "$anchor" ]] && anchor="/"
   done
-  while [[ "$p" != "/" && "$p" == */ ]]; do
-    p="${p%/}"
-  done
-  [[ -z "$p" ]] && p="/"
-  printf '%s\n' "$p"
+  [[ -d "$anchor" && -x "$anchor" ]] || return 1
+  if [[ "$anchor" != "/" ]] && ! path_has_no_links "$anchor"; then
+    # Follow the links by name, as `cd` and `pwd -P` do. Each is read once.
+    path_link_spellings "$anchor" || return 1
+    anchor="$LINK_CANONICAL"
+    [[ "$anchor" != *[[:cntrl:]]* ]] || return 1
+  fi
+  collapse_absolute_path_var "${anchor%/}${suffix}"
+  realpath_store "$path" "$_sc_collapsed_path"
 }
+realpath_var() {
+  realpath_known "$1" && return 0
+  realpath_in_shell "$1" && return 0
+  local resolved
+  resolved="$(exec realpath "$1" 2>/dev/null)" || resolved="$(_realpath "$1")" || return 1
+  realpath_store "$1" "$resolved"
+}
+# Split TEXT at line breaks into _sc_lines. Empty lines are dropped.
+_sc_lines=()
+split_lines() {
+  local IFS=$'\n' reset=""
+  [[ $- == *f* ]] || reset=1
+  set -f
+  # shellcheck disable=SC2206  # splitting is the purpose
+  _sc_lines=($1)
+  [[ -z "$reset" ]] || set +f
+}
+
+# Resolve many paths with at most one process, for realpath_var to find.
+prime_realpaths() {
+  local path output i stored=${#_sc_real_from[@]}
+  local -a ask=() lines=()
+  for path in "$@"; do
+    [[ "$path" == /* && "$path" != *[[:cntrl:]]* ]] || continue
+    [[ "$stored" -gt 0 ]] && realpath_known "$path" && continue
+    realpath_in_shell "$path" && continue
+    [[ -e "$path" ]] && ask+=("$path")
+  done
+  [[ ${ask[0]+_} ]] || return 0
+  # One failure, or a result that holds a newline, makes the lines ambiguous:
+  # nothing is stored then, and each path is resolved on its own.
+  output="$(exec realpath "${ask[@]}" 2>/dev/null)" || return 0
+  split_lines "$output"
+  lines=(${_sc_lines[@]+"${_sc_lines[@]}"})
+  [[ ${#lines[@]} -eq ${#ask[@]} ]] || return 0
+  for i in "${!ask[@]}"; do
+    realpath_store "${ask[$i]}" "${lines[$i]}"
+    # A canonical path is its own canonical path.
+    [[ "${ask[$i]}" == "${lines[$i]}" ]] || realpath_store "${lines[$i]}" "${lines[$i]}"
+  done
+}
+# The parent of an absolute path without a trailing slash, as dirname gives.
+parent_path_var() {
+  _sc_parent_path="${1%/*}"
+  [[ -n "$_sc_parent_path" ]] || _sc_parent_path="/"
+}
+_sc_parent_path=""
+
+# Normalize paths for policy matching: trim trailing slashes except for root.
 
 # The same normalization without a subshell: the result is left in
 # NORMALIZED_MATCH_PATH. The path tests below run once per pair of policy
@@ -624,6 +997,76 @@ is_descendant_path() {
   [[ "$child" == "$parent"/* ]]
 }
 
+# A set of normalized paths, for questions about every pair of a block and a
+# grant that must not cost one test per pair. paths_to_set PATH... fills
+#   _sc_set    a line break, then each path and a line break
+#   _sc_above  the same for each directory above one of them, without
+#              repetition, and the line "=/" when "/" itself is in the set
+# Grants usually share directories, so the second is short, and it is searched
+# first: Bash 3.2 needs milliseconds to search a long string.
+_sc_set=""
+_sc_above=""
+paths_to_set() {
+  local path at last=""
+  _sc_set=$'\n'
+  _sc_above=$'\n'
+  for path in "$@"; do
+    [[ -n "$path" ]] || continue
+    _sc_set+="${path}"$'\n'
+    if [[ "$path" == "/" ]]; then _sc_above+=$'=/\n'; continue; fi
+    at="${path%/*}"
+    [[ "${at:-/}" != "$last" ]] || continue
+    last="${at:-/}"
+    while [[ -n "$at" && "$_sc_above" != *$'\n'"$at"$'\n'* ]]; do
+      _sc_above+="${at}"$'\n'
+      at="${at%/*}"
+    done
+    [[ -n "$at" || "$_sc_above" == *$'\n/\n'* ]] || _sc_above+=$'/\n'
+  done
+  _sc_under_key=""
+}
+
+# path_is_under NAME PATH [strict]: a path of the set _sc_NAME_set is PATH
+# (unless strict) or above it. The answer for a directory is kept for the next
+# path in it.
+_sc_under_key=""
+_sc_under_rc=1
+path_is_under() {
+  local set="_sc_$1_set" above="_sc_$1_above" at="$2" parent
+  above="${!above}"
+  [[ "$at" == /* ]] || return 1
+  if [[ "$at" != "/" && "${3:-}" != strict ]]; then
+    parent="${at%/*}"
+    if [[ "$above" == *$'\n'"${parent:-/}"$'\n'* ]]; then
+      case "${!set}" in *$'\n'"$at"$'\n'*) return 0 ;; esac
+    fi
+  fi
+  if [[ "$at" == "/" ]]; then
+    [[ "${3:-}" != strict && "$above" == *$'\n=/\n'* ]]
+    return
+  fi
+  at="${at%/*}"
+  [[ "$_sc_under_key" != "$1:$at" ]] || return "$_sc_under_rc"
+  _sc_under_key="$1:$at"
+  _sc_under_rc=0
+  [[ "$above" == *$'\n=/\n'* ]] && return 0
+  while [[ -n "$at" ]]; do
+    parent="${at%/*}"
+    if [[ "$above" == *$'\n'"${parent:-/}"$'\n'* ]]; then
+      case "${!set}" in *$'\n'"$at"$'\n'*) return 0 ;; esac
+    fi
+    at="$parent"
+  done
+  _sc_under_rc=1
+  return 1
+}
+
+# The final grants as sets: read-write grants, read-only grants, and every
+# tree a strict sandbox binds before harness state.
+_sc_allowed_set="" _sc_allowed_above=""
+_sc_allowed_ro_set="" _sc_allowed_ro_above=""
+_sc_bound_set="" _sc_bound_above=""
+
 # Returns success when two paths overlap in the same hierarchy direction
 # (same path, ancestor, or descendant).
 paths_overlap_hierarchy() {
@@ -660,6 +1103,36 @@ _link_spelling_is_clean() {
   return 1
 }
 
+# read_link_var LINK sets _sc_link_target. Each link is read once in a launch.
+_sc_link_target=""
+_sc_link_from=()
+_sc_link_to=()
+read_link_var() {
+  local i
+  for i in ${_sc_link_from[@]+"${!_sc_link_from[@]}"}; do
+    if [[ "${_sc_link_from[$i]}" == "$1" ]]; then _sc_link_target="${_sc_link_to[$i]}"; return 0; fi
+  done
+  _sc_link_target="$(exec /usr/bin/readlink "$1" 2>/dev/null)" || return 1
+  _sc_link_from+=("$1")
+  _sc_link_to+=("$_sc_link_target")
+}
+# Read the links among PATHs with one process.
+prime_links() {
+  local path output
+  local -a ask=() lines=()
+  for path in "$@"; do
+    [[ -L "$path" ]] && ask+=("$path")
+  done
+  [[ ${#ask[@]} -gt 1 ]] || return 0
+  output="$(exec /usr/bin/readlink "${ask[@]}" 2>/dev/null)" || return 0
+  split_lines "$output"
+  lines=(${_sc_lines[@]+"${_sc_lines[@]}"})
+  # A target that holds a newline makes the lines ambiguous.
+  [[ ${#lines[@]} -eq ${#ask[@]} ]] || return 0
+  _sc_link_from+=("${ask[@]}")
+  _sc_link_to+=("${lines[@]}")
+}
+
 # path_link_spellings PATH
 # Resolve PATH one link at a time, as the kernel does, and set LINK_SPELLINGS
 # to every name met on the way: PATH itself, the path after each link is
@@ -675,6 +1148,11 @@ path_link_spellings() {
   local path="$1" resolved="" rest comp cand target spelled hops=0
   LINK_SPELLINGS=()
   LINK_CANONICAL=""
+  if path_has_no_links "$path"; then
+    LINK_SPELLINGS=("$path")
+    LINK_CANONICAL="$path"
+    return 0
+  fi
   [[ "$path" == /* ]] || return 1
   while [[ "$path" != "/" && "$path" == */ ]]; do
     path="${path%/}"
@@ -704,7 +1182,8 @@ path_link_spellings() {
     if [[ -L "$cand" ]]; then
       hops=$((hops + 1))
       [[ "$hops" -le 40 ]] || return 1
-      target="$(/usr/bin/readlink "$cand" 2>/dev/null)" || return 1
+      read_link_var "$cand" || return 1
+      target="$_sc_link_target"
       [[ -n "$target" ]] || return 1
       if [[ "$target" == /* ]]; then
         resolved=""
@@ -722,10 +1201,12 @@ path_link_spellings() {
 # The absolute spelling of an access path as the user wrote it, before links
 # are resolved: ~ expanded, a relative path anchored to BASE_DIR, and "." and
 # empty components dropped. resolve_access_path canonicalizes blocks, which
-# loses the link name; this keeps it so the name is blocked too. Prints
-# nothing when the path contains "..", which only resolution can interpret.
-written_access_path() {
+# loses the link name; this keeps it so the name is blocked too. Empty
+# when the path contains "..", which only resolution can interpret.
+_sc_written_access_path=""
+written_access_path_var() {
   local p="$1" base_dir="$2"
+  _sc_written_access_path=""
   if [[ "$p" =~ ^~(/|$) ]]; then
     p="${HOME}${p:1}"
   elif [[ "$p" != /* ]]; then
@@ -734,7 +1215,8 @@ written_access_path() {
   case "${p}/" in
     */../*) return 0 ;;
   esac
-  _collapse_absolute_path "$p"
+  collapse_absolute_path_var "$p"
+  _sc_written_access_path="$_sc_collapsed_path"
 }
 
 # -------- Platform detection --------
@@ -764,255 +1246,25 @@ detect_platform() {
     error "internal privilege root override is only permitted with --dry-run"
     exit 1
   fi
-  case "$(uname -s)" in
-    Darwin) PLATFORM="darwin" ;;
-    Linux)  PLATFORM="linux" ;;
-    *)      error "unsupported platform: $(uname -s)"; exit 1 ;;
+  case "$SCODE_HOST" in
+    darwin|linux) PLATFORM="$SCODE_HOST" ;;
+    *) error "unsupported platform: $(uname -s)"; exit 1 ;;
   esac
 }
 
-usage() {
-  echo "${PROGRAM_NAME} ${PROGRAM_VERSION}"
-  cat <<'EOF'
-Safe sandbox wrapper for AI coding harnesses.
-
-Usage:
-  scode [options] [--] <command> [args...]
-  scode [options] <harness> [args...]       # shortcut for known harnesses
-  scode                                     # defaults to: opencode
-  scode audit [--watch|-w] <logfile>          # parse denial log, suggest --allow flags
-
-Options:
-  -h, --help          Show this help and exit
-  -V, --version       Show version and exit
-  -n, --no-net        Disable network access inside the sandbox
-  --net-proxy-port PORT
-                      With network off: leave loopback TCP port PORT reachable
-                      (macOS: the host's port; Linux: relayed to --net-proxy-socket)
-  --net-proxy-socket PATH
-                      Linux, with --net-proxy-port: the Unix socket the port relays to
-  -C, --cwd DIR       Project/working directory (default: $PWD; singleton)
-  --ro                Mount project directory read-only
-  --rw                Mount project directory read-write (default)
-  --block PATH        Block access to a path (directory or file; can be repeated)
-  --allow PATH        Request recursive access (subject to policy precedence; repeatable)
-  --allow-ro PATH     Grant recursive read/exec access, never writes (repeatable)
-  --allow-staged PATH Grant read-write to a file and .tmp.<8 hex digits> siblings
-                      (repeatable; macOS only, since 0.6.8)
-  --strict            Deny-default; project, system, scratch, and detected harness grants
-  --trust LEVEL       Named trust preset: trusted, standard, untrusted (singleton)
-  --config FILE       Use FILE as config (default: ~/.config/scode/sandbox.yaml; singleton)
-  --scrub-env         Scrub sensitive env vars (API keys, tokens) before exec
-  --keep-env NAMES    Exempt comma-separated env var names from --scrub-env
-                      (repeatable; names only, no patterns)
-  --no-credential-sync
-                      Compatibility no-op for 0.6.8. scode never reads,
-                      copies, changes, or checks a harness login.
-  --login-store       Opt in to macOS claude/agy login-store access (default: off)
-  --no-login-store    Suppress login-store grants; wins over --login-store.
-                      Without an applied grant, keychain services are denied
-  --log FILE          Replace FILE with stderr capture (creates parent dirs; singleton)
-  --dry-run           Print sandbox profile/command without executing
-
-Path Semantics:
-  Relative paths for --block/--allow/--allow-ro/--allow-staged and config lists resolve
-  against the project directory (--cwd, or $PWD by default).
-  --allow and --allow-ro are recursive; --allow-staged is bounded to files.
-  Staged base symlinks are refused; matching ignores case in the whole staged path.
-  CLI blocks beat config allows; CLI allows can make
-  exceptions. Grok blocks, project read-only, and privilege masks remain final.
-  Relative --config/--log paths use the invoking directory.
-  Options stop at the command. Use separate values, not --option=value or
-  bundled short flags. Repeated --ro/--rw use the last value.
-  Full precedence and platform differences: docs/policy.md.
-
-Known Harnesses (can be used directly without --):
-EOF
-  local harness_list
-  harness_list="$(printf '%s, ' "${KNOWN_HARNESSES[@]}")"
-  echo "  ${harness_list%, }"
-  echo ""
-  echo "  A standalone binary named 'agent' is unknown. A symlink that resolves"
-  echo "  to cursor-agent is recognized after executable canonicalization."
-  cat <<'EOF'
-
-Default Protections:
-  The following paths are blocked by default:
-    Personal media, documents, downloads, and shell/database histories
-    ~/.ssh, ~/.gnupg, ~/.pki, cloud/container/IaC credentials
-    Password managers, browser profiles, keyrings, and package tokens
-    ~/.npmrc, ~/.netrc, ~/.git-credentials, ~/.pypirc
-    ~/.config/gh, ~/.config/glab-cli, ~/.huggingface
-    ~/Library (macOS; claude/agy login-store exceptions described below)
-    Additional Linux-specific blocks (browser profiles, keyrings, etc.)
-
-  Use --allow to override specific defaults:
-    scode --allow ~/Documents claude
-
-Config File:
-  ~/.config/scode/sandbox.yaml
-
-  Scalar options (applied unless overridden by CLI flags):
-    net: off             # same as --no-net
-    fs_mode: ro          # same as --ro
-    strict: true         # same as --strict
-    scrub_env: true      # same as --scrub-env
-    login_store: false   # user config only; true opts in like --login-store
-    no_login_store: true # wins over CLI/user opt-in, including in project config
-    grok_defense: true   # harden Grok collection + block repo history/secrets
-
-  Example:
-    strict: true
-    scrub_env: true
-    blocked:
-      - ~/.aws
-      - ~/.gnupg
-    allowed_ro:
-      - ~/reference-data
-    allowed_staged:      # macOS only; exact base plus bounded staging siblings
-      - /store/state.json
-
-Environment:
-  SCODE_CONFIG       Path to config file (default: ~/.config/scode/sandbox.yaml)
-  SCODE_NET          "on" (default) or "off"
-  SCODE_FS_MODE      "rw" (default) or "ro"
-  SCODE_ACCOUNT_FILE Append one JSON line at exit with per-run scratch usage
-                     (KiB, duration, exit code); parent dir must exist; a
-                     relative path resolves against the invoking directory
-  SCODE_ACCOUNT_ID   Correlation token (letters, digits, . _ : -; at most
-                     128 characters) recorded in the account line; neither
-                     variable is passed to the sandboxed child
-
-Platform Support:
-  macOS:  Uses sandbox-exec (built-in)
-  Linux:  Uses bubblewrap (bwrap). Install:
-            apt install bubblewrap    # Debian/Ubuntu
-            dnf install bubblewrap    # Fedora/RHEL
-
-Examples:
-  scode opencode                     # run opencode in sandbox
-  scode claude                       # run claude in sandbox
-  scode codemux tui -a claude        # run codemux with claude adapter
-  scode -- npm test                  # run any command in sandbox
-  scode --ro claude                  # read-only project
-  scode --allow ~/Documents claude   # unblock ~/Documents
-  scode -n claude                    # no network access
-  scode --strict claude              # deny-default; ~/.claude stays read-write
-  scode --trust untrusted claude     # restrictive preset; no harness-state auto-allow
-  scode --trust trusted claude       # minimal sandbox (rw, net on)
-  scode --scrub-env claude           # scrub API keys from env
-  scode --log session.log claude     # capture stderr; replaces session.log
-  scode audit session.log            # parse denials, suggest --allow flags
-
-Strict Mode Auto-Allow:
-  When --strict detects a known harness, it automatically allows read-write access to:
-    - The harness config/state paths (e.g. ~/.claude for claude)
-  Write access is required: harnesses keep their state there, and most rotate
-  their own credential in place. macOS login-store access is off by default.
-  --login-store or user login_store: true opts in for normal and strict claude/agy
-  runs: ~/Library/Keychains is read-write so the harness can refresh its own item;
-  ~/Library/Preferences/com.apple.security.plist is read-only when it exists.
-  The invoked name must be claude or agy (optionally .exe), or Claude Code's
-  native-installer file claude/versions/<version> itself, resolving to a regular
-  executable outside the project. Version-number targets qualify; interpreter
-  entry scripts and shell -c wrappers do not. Both modes report granted paths.
-  Every process in that sandbox can read Keychain items whose access list trusts
-  /usr/bin/security without a dialog: the harness login including its refresh
-  token, and tokens other tools stored through security (e.g. a GitHub CLI token).
-  It can read and copy out login.keychain-db, encrypted under the account's login
-  password, which can then be attacked offline. It can create, modify or delete
-  files in the keychain directory. It cannot change the default keychain or search
-  list through the read-only preference file. Other Library paths remain blocked.
-  scode never reads or copies a login. The harness uses one login store, so scode
-  cannot create a stale refresh-token copy. Existing copies are left alone.
-  --no-login-store (config: no_login_store: true), an overlapping --block, or
-  --trust untrusted suppresses the grant, even after opt-in. Project login_store
-  cannot enable it. Without access, the harness cannot use a Keychain login.
-  A sandboxed claude on macOS falls back to ~/.claude/.credentials.json if one
-  exists and is accessible; scode does not inspect that file.
-  Keychain services: unless the grant is applied and
-  ~/Library/Keychains/login.keychain-db exists as a file under the sandbox HOME,
-  the grant is not made and every macOS profile ends with a deny of Mach lookups
-  for com.apple.authd, com.apple.security.agent,
-  com.apple.security.agent.login, com.apple.security.authhost, and
-  com.apple.securityd.xpc, and with a deny of the login keychain
-  directories. No authorization session can then be made, so the dialog for
-  a missing default keychain cannot be requested. This holds for every
-  command, in every mode. com.apple.SecurityServer stays reachable, because
-  programs load the system root certificates through it. An --allow of the
-  Keychains directory has no effect without the grant: that final deny
-  overrides it, so the files never come with the daemon that decrypts their
-  items.
-  See docs/security.md for the exposure and precedence.
-  Detection does not certify authentication compatibility.
-  Use --block to suppress a specific auto-allow (e.g. --block ~/.claude).
-  --trust untrusted disables harness-state and Keychain auto-allows entirely.
-
-Trust Presets:
-  --trust trusted      Minimal sandbox: rw, network on, no strict, no scrub-env.
-                       Overrides config-level settings for these four values.
-  --trust standard     Default behavior (same as no --trust flag).
-  --trust untrusted    --strict + --no-net + --scrub-env + --ro, without automatic
-                       harness grants. Overrides config scalars;
-                       config allows and the project grant still apply.
-  Explicit flags (--rw, --strict, etc.) override --trust settings.
-
-Project Config:
-  .scode.yaml in the project root (--cwd directory) is loaded with lower
-  priority than the user config. It may only tighten the policy; project
-  allowed paths and permissive scalar values are ignored.
-
-Audit Subcommand:
-  scode audit <logfile>
-  scode audit --watch <logfile>
-  Parses denial patterns from --log output and categorizes paths against the
-  effective blocked list recorded in the log. Suggests --allow flags for
-  default/platform blocks; custom policy blocks (--block, config, project)
-  are labeled separately with no --allow suggestion. Falls back to built-in
-  defaults for logs without blocked metadata.
-  With --watch (-w), tails the log file and prints new denials in real-time.
-
-Browser Support:
-  scode automatically prevents double-sandboxing by exporting:
-    SCODE_SANDBOXED=1              - signals tools they're inside scode
-    ELECTRON_DISABLE_SANDBOX=1     - disables Electron's sandbox
-    PLAYWRIGHT_MCP_NO_SANDBOX=1    - disables Playwright MCP's sandbox
-    CHROMIUM_FLAGS="--no-sandbox"  - disables Chrome/Chromium's sandbox
-
-  For Puppeteer and Playwright library usage, scode injects a Node.js
-  preload module (via NODE_OPTIONS) that patches child_process.spawn,
-  spawnSync, exec, execSync, execFile, and execFileSync to automatically
-  add --no-sandbox when launching Chromium binaries.
-  A compromised renderer therefore inherits everything the outer scode policy
-  permits. Minimize explicit allows and use --trust untrusted for hostile input.
-
-  Chrome/Playwright also need --no-sandbox for sandbox-exec (nested sandbox).
-  For Claude Code with Playwright plugin, create .mcp.json in project root:
-    {
-      "mcpServers": {
-        "playwright": {
-          "command": "npx",
-          "args": ["@playwright/mcp@0.0.78", "--no-sandbox"]
-        }
-      }
-    }
-EOF
-}
-
-version() {
-  echo "${PROGRAM_NAME} ${PROGRAM_VERSION}"
-}
-
 error() {
-  printf '%b%s%b\n' "${RED}${PROGRAM_NAME}: " "$(terminal_escape "$*")" "${NC}" >&2
+  terminal_escape_var "$*"
+  printf '%b%s%b\n' "${RED}${PROGRAM_NAME}: " "$_sc_terminal_escaped" "${NC}" >&2
 }
 
 warning() {
-  printf '%b%s%b\n' "${YELLOW}${PROGRAM_NAME}: " "$(terminal_escape "$*")" "${NC}" >&2
+  terminal_escape_var "$*"
+  printf '%b%s%b\n' "${YELLOW}${PROGRAM_NAME}: " "$_sc_terminal_escaped" "${NC}" >&2
 }
 
 info() {
-  printf '%b%s%b\n' "${GREEN}${PROGRAM_NAME}: " "$(terminal_escape "$*")" "${NC}" >&2
+  terminal_escape_var "$*"
+  printf '%b%s%b\n' "${GREEN}${PROGRAM_NAME}: " "$_sc_terminal_escaped" "${NC}" >&2
 }
 
 # Ensure the parent directory for a log file exists.
@@ -1023,7 +1275,8 @@ ensure_log_parent_dir() {
     exit 1
   fi
   local log_dir
-  log_dir="$(dirname "${log_file}")"
+  parent_path_var "$log_file"
+  log_dir="$_sc_parent_path"
   if [[ -d "${log_dir}" ]]; then
     return 0
   fi
@@ -1190,6 +1443,60 @@ note_pending_int() {
   printf 'INT\n' >&7 2>/dev/null || true
 }
 
+# Per-run queue for INT arriving in the launch phase: before the fork,
+# between the fork and command_pid=$! (a parent-side queue cannot reach
+# the already-forked launcher there), and through the chain's SIG_IGN
+# window. Created before the launch so its environment can carry the path;
+# on failure the path stays empty and INT delivery in that window
+# degrades to kill-only.
+#
+# The queue and the mark live in one private directory: on macOS the run's
+# scratch directory, elsewhere one mktemp makes. The EXIT trap removes it.
+prepare_launch_signals() {
+  local dir="$SCODE_DARWIN_TMPDIR"
+  _SCODE_PENDING_INT_FILE=""
+  _SCODE_TRAP_BUSY=""
+  _SCODE_RUN_DIR=""
+  if [[ -z "$dir" ]]; then
+    if ! _SCODE_RUN_DIR="$(exec mktemp -d "${TMPDIR:-/tmp}/scode-run.XXXXXX" 2>/dev/null)"; then
+      _SCODE_RUN_DIR=""
+      printf 'scode: could not create the pending-signal file; a Ctrl-C during launch may be lost\n' >&2 || true
+      return 0
+    fi
+    dir="$_SCODE_RUN_DIR"
+  fi
+  # The braces keep the 2>/dev/null scoped to the open attempt: a bare
+  # `exec 7>>file 2>/dev/null` in a condition applies BOTH redirections
+  # to the shell for good, and stderr goes silent for the rest of the
+  # run -- warnings, group notes, everything. Verified on bash 3.2.
+  # Appends go through this descriptor, never through the path: the
+  # file lives in a directory the command may be able to write (the
+  # macOS scratch, or a caller-pointed TMPDIR under the project) and
+  # could swap for a symlink -- a path append would make the
+  # unsandboxed parent write into a file of the command's choosing.
+  # The descriptor is pinned at creation, before the command exists; the
+  # launcher closes it before the engine execs, so the engine never
+  # holds it.
+  if ! { exec 7>>"${dir%/}/scode-int"; } 2>/dev/null; then
+    printf 'scode: could not open the pending-signal file; a Ctrl-C during launch may be lost\n' >&2 || true
+  else
+    _SCODE_PENDING_INT_FILE="${dir%/}/scode-int"
+  fi
+  # Launch-phase INT handshake: the INT trap creates the mark directory
+  # while it classifies and records, and removes it on the way out; the
+  # launcher waits (bounded) for the mark to disappear before it reads
+  # the pending file. Without it, an INT landing while the trap's ps
+  # classification runs could reach a launcher that reads the
+  # still-empty pending file, execs the engine, and loses the Ctrl-C --
+  # the late record has no reader, and the group branch never kills.
+  # The mark is a directory inside the 0700 directory above, never a
+  # written file: mkdir and rmdir refuse a final-path symlink
+  # instead of following one, so a sandboxed command that plants one
+  # cannot aim the parent's trap at an outside file. A command that
+  # pins the mark in place only adds a bounded two-second launch delay.
+  _SCODE_TRAP_BUSY="${dir%/}/scode-busy"
+}
+
 # Run a command and mirror its stderr to both terminal and log file without
 # process substitution (works in restricted runtimes where /dev/fd is blocked).
 run_with_stderr_log() {
@@ -1307,52 +1614,7 @@ run_with_stderr_log() {
     fi
   fi
 
-  # Per-run queue for INT arriving in the launch phase: before the fork,
-  # between the fork and command_pid=$! (a parent-side queue cannot reach
-  # the already-forked launcher there), and through the chain's SIG_IGN
-  # window. Created eagerly so the launcher env can carry the path; on
-  # failure the path stays empty and INT delivery in that window
-  # degrades to kill-only. Removed by the EXIT trap.
-  _SCODE_PENDING_INT_FILE=""
-  if ! _SCODE_PENDING_INT_FILE="$(mktemp "${TMPDIR:-/tmp}/scode-int.XXXXXX" 2>/dev/null)"; then
-    _SCODE_PENDING_INT_FILE=""
-    printf 'scode: could not create the pending-signal file; a Ctrl-C during launch may be lost\n' >&2 || true
-  elif ! { exec 7>>"$_SCODE_PENDING_INT_FILE"; } 2>/dev/null; then
-    # The braces keep the 2>/dev/null scoped to the open attempt: a bare
-    # `exec 7>>file 2>/dev/null` in a condition applies BOTH redirections
-    # to the shell for good, and stderr goes silent for the rest of the
-    # run -- warnings, group notes, everything. Verified on bash 3.2.
-    # Appends go through this descriptor, never through the path: the
-    # file lives in the caller's temp directory, which a command whose
-    # sandbox grants that directory (a caller-pointed TMPDIR under the
-    # project) could swap for a symlink -- a path append would make the
-    # unsandboxed parent write into a file of the command's choosing.
-    # The descriptor is pinned at creation; the launcher's fd guard
-    # closes it before the engine execs, so the engine never holds it.
-    rm -f "$_SCODE_PENDING_INT_FILE" 2>/dev/null || true
-    _SCODE_PENDING_INT_FILE=""
-    printf 'scode: could not open the pending-signal file; a Ctrl-C during launch may be lost\n' >&2 || true
-  fi
-  # Launch-phase INT handshake: the INT trap creates the mark directory
-  # while it classifies and records, and removes it on the way out; the
-  # launcher waits (bounded) for the mark to disappear before it reads
-  # the pending file. Without it, an INT landing while the trap's ps
-  # classification runs could reach a launcher that reads the
-  # still-empty pending file, execs the engine, and loses the Ctrl-C --
-  # the late record has no reader, and the group branch never kills.
-  # The mark is a directory inside a 0700 directory mktemp reserved,
-  # never a written file: mkdir and rmdir refuse a final-path symlink
-  # instead of following one, so a sandboxed command that plants one
-  # cannot aim the parent's trap at an outside file. A command that
-  # pins the mark in place only adds a bounded two-second launch delay.
-  # Removed by the EXIT trap.
-  _SCODE_TRAP_BUSY=""
-  _SCODE_TRAP_BUSY_DIR=""
-  if ! _SCODE_TRAP_BUSY_DIR="$(mktemp -d "${TMPDIR:-/tmp}/scode-busy.XXXXXX" 2>/dev/null)"; then
-    _SCODE_TRAP_BUSY_DIR=""
-  else
-    _SCODE_TRAP_BUSY="${_SCODE_TRAP_BUSY_DIR}/busy"
-  fi
+  prepare_launch_signals
   local rc=0
   local signal_rc=0
   local group_signaled=0
@@ -1401,13 +1663,13 @@ run_with_stderr_log() {
   # unopenable, sentinel empty) keeps the path open; the branch already
   # runs without the sentinel and its completion proof.
   if [[ -n "$_scode_sentinel" ]]; then
-    if ( : <&0 ) 2>/dev/null; then
+    if { : <&0; } 2>/dev/null; then
       "$@" 2>&6 <&0 &
     else
       "$@" 2>&6 </dev/null &
     fi
   else
-    if ( : <&0 ) 2>/dev/null; then
+    if { : <&0; } 2>/dev/null; then
       "$@" 2>"${stderr_pipe}" <&0 &
     else
       "$@" 2>"${stderr_pipe}" </dev/null &
@@ -1620,52 +1882,7 @@ run_engine_forwarding() {
   # so piped input and interactive harnesses keep working. A caller with no
   # stdin at all (`scode -- cmd 0<&-`) would fail the redirection outright
   # and kill the launch; that caller gets the async default instead.
-  # Per-run queue for INT arriving in the launch phase: before the fork,
-  # between the fork and command_pid=$! (a parent-side queue cannot reach
-  # the already-forked launcher there), and through the chain's SIG_IGN
-  # window. Created eagerly so the launcher env can carry the path; on
-  # failure the path stays empty and INT delivery in that window
-  # degrades to kill-only. Removed by the EXIT trap.
-  _SCODE_PENDING_INT_FILE=""
-  if ! _SCODE_PENDING_INT_FILE="$(mktemp "${TMPDIR:-/tmp}/scode-int.XXXXXX" 2>/dev/null)"; then
-    _SCODE_PENDING_INT_FILE=""
-    printf 'scode: could not create the pending-signal file; a Ctrl-C during launch may be lost\n' >&2 || true
-  elif ! { exec 7>>"$_SCODE_PENDING_INT_FILE"; } 2>/dev/null; then
-    # The braces keep the 2>/dev/null scoped to the open attempt: a bare
-    # `exec 7>>file 2>/dev/null` in a condition applies BOTH redirections
-    # to the shell for good, and stderr goes silent for the rest of the
-    # run -- warnings, group notes, everything. Verified on bash 3.2.
-    # Appends go through this descriptor, never through the path: the
-    # file lives in the caller's temp directory, which a command whose
-    # sandbox grants that directory (a caller-pointed TMPDIR under the
-    # project) could swap for a symlink -- a path append would make the
-    # unsandboxed parent write into a file of the command's choosing.
-    # The descriptor is pinned at creation; the launcher's fd guard
-    # closes it before the engine execs, so the engine never holds it.
-    rm -f "$_SCODE_PENDING_INT_FILE" 2>/dev/null || true
-    _SCODE_PENDING_INT_FILE=""
-    printf 'scode: could not open the pending-signal file; a Ctrl-C during launch may be lost\n' >&2 || true
-  fi
-  # Launch-phase INT handshake: the INT trap creates the mark directory
-  # while it classifies and records, and removes it on the way out; the
-  # launcher waits (bounded) for the mark to disappear before it reads
-  # the pending file. Without it, an INT landing while the trap's ps
-  # classification runs could reach a launcher that reads the
-  # still-empty pending file, execs the engine, and loses the Ctrl-C --
-  # the late record has no reader, and the group branch never kills.
-  # The mark is a directory inside a 0700 directory mktemp reserved,
-  # never a written file: mkdir and rmdir refuse a final-path symlink
-  # instead of following one, so a sandboxed command that plants one
-  # cannot aim the parent's trap at an outside file. A command that
-  # pins the mark in place only adds a bounded two-second launch delay.
-  # Removed by the EXIT trap.
-  _SCODE_TRAP_BUSY=""
-  _SCODE_TRAP_BUSY_DIR=""
-  if ! _SCODE_TRAP_BUSY_DIR="$(mktemp -d "${TMPDIR:-/tmp}/scode-busy.XXXXXX" 2>/dev/null)"; then
-    _SCODE_TRAP_BUSY_DIR=""
-  else
-    _SCODE_TRAP_BUSY="${_SCODE_TRAP_BUSY_DIR}/busy"
-  fi
+  prepare_launch_signals
   local rc=0
   local signal_rc=0
   local group_signaled=0
@@ -1700,7 +1917,7 @@ run_engine_forwarding() {
   # so piped input and interactive harnesses keep working. A caller with no
   # stdin at all (`scode -- cmd 0<&-`) would fail the redirection outright
   # and kill the launch; that caller gets the async default instead.
-  if ( : <&0 ) 2>/dev/null; then
+  if { : <&0; } 2>/dev/null; then
     run_sandbox_engine_with_closed_fds "$@" <&0 &
   else
     run_sandbox_engine_with_closed_fds "$@" </dev/null &
@@ -1749,11 +1966,10 @@ run_engine_forwarding() {
 # Both platforms run this launcher. It is excluded from kcov because it closes
 # the reporting descriptor and execs; runtime tests exercise it separately.
 # Neither sandbox-exec nor bubblewrap can close inherited descriptors for us
-# (bubblewrap has no such option in any released version). Start the engine
-# through a fixed privileged Bash that closes every inherited descriptor except
-# standard input/output/error, then replaces itself with the engine. The -c
-# program is a trusted constant; all engine/profile/command values remain
-# positional argv entries.
+# (bubblewrap has no such option in any released version). Close every inherited
+# descriptor except standard input/output/error, then become the engine. The
+# interpreter's program is a trusted constant; all engine/profile/command values
+# remain positional argv entries.
 #
 # The launcher ends in exec on purpose: every caller runs it as a background
 # child, so $! names the engine process itself and a forwarded signal reaches
@@ -1768,12 +1984,11 @@ run_engine_forwarding() {
 # than counted as untested.
 # shellcheck disable=SC2329  # handed to the runners as an argument and launched from run_engine_forwarding
 run_sandbox_engine_with_closed_fds() {
-  # shellcheck disable=SC2016  # expanded by the fixed inner Bash, not this one
   # A queued INT rides along as a path: SCODE_PENDING_INT_FILE names the
   # per-run file forward_or_note appends to whenever an INT arrives
   # before the engine's dispositions are known-good -- before the launch,
   # between the fork and the engine pid being recorded, and through the
-  # SIG_IGN window. The inner interpreter reads it once SIG_DFL is restored,
+  # SIG_IGN window. The interpreter below reads it once SIG_DFL is restored,
   # which is what makes the file work where an environment snapshot
   # cannot: the trap writes to this process's copy of the parent's
   # variables, and a child that forked before the write inherits the old
@@ -1785,89 +2000,141 @@ run_sandbox_engine_with_closed_fds() {
   # means deliver one INT: the chain never launches and the run exits
   # with the conventional 128+n. Every branch removes the paths before
   # the exec, so the engine's environment stays clean.
-  SCODE_TRAP_BUSY="${_SCODE_TRAP_BUSY:-}" SCODE_PENDING_INT_FILE="${_SCODE_PENDING_INT_FILE:-}" exec /usr/bin/env "PATH=${SCODE_CALLER_PATH}" /bin/bash -p -c '
-    for fd_path in /dev/fd/[0-9]*; do
-      fd=${fd_path##*/}
-      case "$fd" in 0|1|2) continue ;; esac
-      [[ "$fd" =~ ^[0-9]+$ ]] || continue
-      eval "exec ${fd}>&-"
+  local fd_path fd name
+  export PATH="$SCODE_CALLER_PATH"
+  export SCODE_TRAP_BUSY="${_SCODE_TRAP_BUSY:-}" SCODE_PENDING_INT_FILE="${_SCODE_PENDING_INT_FILE:-}"
+  for fd_path in /dev/fd/[0-9]*; do
+    fd=${fd_path##*/}
+    case "$fd" in 0|1|2) continue ;; esac
+    [[ "$fd" =~ ^[0-9]+$ ]] || continue
+    eval "exec ${fd}>&-"
+  done
+  # Bash started this chain from an asynchronous command, and with job
+  # control off Bash applies SIG_IGN to SIGINT and SIGQUIT in the child;
+  # the ignored disposition survives every exec that follows, so the
+  # engine would ignore Ctrl-C and the terminal group SIGINT entirely.
+  # Bash itself cannot undo this (a signal ignored on entry cannot be
+  # trapped or reset), but an interpreter can: it restores SIG_DFL before
+  # the final exec, returning the engine to the dispositions it had when
+  # Bash ran it in the foreground. SIGPIPE and SIGXFSZ are restored for a
+  # different reason: scode ignores XFSZ, and CPython starts with both
+  # ignored.
+  #
+  # Perl comes first: it starts in a tenth of the time python3 takes, and
+  # on macOS /usr/bin/python3 is a stub that looks the interpreter up
+  # through xcrun, and asks to install the developer tools when there are
+  # none. The path is absolute: a PATH lookup here would run a
+  # project-supplied perl with host privileges, because this chain still
+  # runs before the sandbox starts.
+  if [[ -x /usr/bin/perl ]]; then
+    # perl reads these at startup, before any of the program below runs,
+    # so inherited values could load a module from the project, or write a
+    # file, with host privileges. They are kept under names perl does not
+    # read, and the program restores them before the exec, so the engine
+    # still gets the environment the caller supplied, intact.
+    export _sc_perl_names="PERL5OPT PERL5LIB PERLLIB PERL5DB PERL_BADLANG PERL_UNICODE PERLIO PERLIO_DEBUG VERSIONER_PERL_VERSION VERSIONER_PERL_PREFER_32_BIT"
+    for name in $_sc_perl_names; do
+      unset "_sc_keep_$name"
+      [[ -n "${!name+1}" ]] || continue
+      export "_sc_keep_$name=${!name}"
+      unset "$name"
     done
-    # Bash started this chain from an asynchronous command, and with job
-    # control off Bash applies SIG_IGN to SIGINT and SIGQUIT in the child;
-    # the ignored disposition survives every exec that follows, so the
-    # engine would ignore Ctrl-C and the terminal group SIGINT entirely.
-    # Bash itself cannot undo this (a signal ignored on entry cannot be
-    # trapped or reset), but python3 can: it restores SIG_DFL before the
-    # final exec, returning the engine to the dispositions it had when
-    # Bash ran it in the foreground. Two further signals are restored for
-    # a different reason: CPython itself starts with SIGPIPE and SIGXFSZ
-    # ignored, so a launcher that stopped at INT and QUIT would hand every
-    # engine broken-pipe semantics -- a truncated yes | head would exit 1
-    # with an error instead of dying with the conventional 141. -I
-    # (isolated mode) is not optional here: with -c, CPython puts the
-    # current directory first on sys.path, and this chain runs inside the
-    # project -- without -I a project-local signal.py or enum.py would
-    # execute with full host privileges before the sandbox starts. -I also
-    # implies -E and -s, so inherited PYTHON* variables cannot reach this
-    # interpreter either. The engine itself keeps the environment the
+    # No warning about a locale the host does not have.
+    export PERL_BADLANG=0
+    exec /usr/bin/perl -e '
+$SIG{INT} = "DEFAULT";
+$SIG{QUIT} = "DEFAULT";
+$SIG{PIPE} = "DEFAULT";
+$SIG{XFSZ} = "DEFAULT";
+my $pending = delete $ENV{"SCODE_PENDING_INT_FILE"};
+my $busy = delete $ENV{"SCODE_TRAP_BUSY"};
+if ($pending) {
+    my $queued = 0;
+    my $settle = time() + 2;
+    while (1) {
+        # The mark is a directory the trap removes when its
+        # classification and record are done; wait for it to disappear
+        # so the read below cannot slip past the append.
+        while ($busy && time() < $settle && -d $busy) {
+            select(undef, undef, undef, 0.001);
+        }
+        my $n = undef;
+        if (open(my $fh, "<", $pending)) {
+            $n = read($fh, my $byte, 1);
+            close($fh);
+        }
+        $queued = 1 if defined($n) && $n > 0;
+        last if $queued;
+        # A trap may have created the mark during the read; if one is
+        # still set, loop and read again. Past the deadline, proceed.
+        last if !($busy && time() < $settle && -d $busy);
+    }
+    if ($queued) {
+        kill("INT", $$);
+    }
+ }
+# Give back the variables the launcher set aside.
+delete $ENV{"PERL_BADLANG"};
+foreach my $name (split(" ", delete $ENV{"_sc_perl_names"})) {
+    $ENV{$name} = delete $ENV{"_sc_keep_$name"} if exists $ENV{"_sc_keep_$name"};
+ }
+exec { $ARGV[0] } @ARGV;
+print STDERR "scode: engine exec failed: $!\n";
+exit 1;
+' -- "$@"
+  fi
+  # -I (isolated mode) is not optional here: with -c, CPython puts the
+  # current directory first on sys.path, and this chain runs inside the
+  # project -- without -I a project-local signal.py or enum.py would
+  # execute with full host privileges before the sandbox starts. -I also
+  # implies -E and -s, so inherited PYTHON* variables cannot reach this
+  # interpreter either.
+  if [[ -x /usr/bin/python3 ]]; then
+    # On macOS /usr/bin/python3 is a shim that resolves the real
+    # interpreter through xcrun and honors DEVELOPER_DIR before any
+    # python code runs, so -I cannot help: the shim would execute
+    # code from the pointed-at directory before the sandbox starts.
+    # Move the variable aside for the shim and restore it for the
+    # engine below, so the engine still receives the environment the
     # caller supplied, intact.
-    if [[ -x /usr/bin/python3 ]]; then
-      # On macOS /usr/bin/python3 is a shim that resolves the real
-      # interpreter through xcrun and honors DEVELOPER_DIR before any
-      # python code runs, so -I cannot help: the shim would execute
-      # code from the pointed-at directory before the sandbox starts.
-      # Move the variable aside for the shim and restore it for the
-      # engine below, so the engine still receives the environment the
-      # caller supplied, intact.
-      _sc_dd="${DEVELOPER_DIR:-}"
-      _sc_dd_set="${DEVELOPER_DIR+1}"
-      export _sc_dd _sc_dd_set
-      unset DEVELOPER_DIR
-      # The CPython startup rewrites a C locale: with LC_ALL absent and
-      # LC_CTYPE C or POSIX, PEP 538 coercion sets LC_CTYPE=C.UTF-8 in
-      # the environment, and the exec below would hand that rewrite to
-      # the engine. The chain captures the three locale variables and
-      # the program puts them back before the exec, so the engine gets
-      # the environment the caller supplied, intact. Perl performs no
-      # such rewrite; only this branch needs the dance.
-      _sc_lc_all="${LC_ALL:-}" _sc_lc_all_set="${LC_ALL+1}"
-      _sc_lc_ctype="${LC_CTYPE:-}" _sc_lc_ctype_set="${LC_CTYPE+1}"
-      _sc_lang="${LANG:-}" _sc_lang_set="${LANG+1}"
-      export _sc_lc_all _sc_lc_all_set _sc_lc_ctype _sc_lc_ctype_set
-      export _sc_lang _sc_lang_set
-      # xcrun, behind the python3 shim, injects SDKROOT, CPATH, and
-      # LIBRARY_PATH when the caller left them unset -- a compiler
-      # environment the caller never chose, handed to the engine with
-      # the rest of the environment. The same carrier dance restores
-      # the exact caller state before the exec.
-      _sc_sdkroot="${SDKROOT:-}" _sc_sdkroot_set="${SDKROOT+1}"
-      _sc_cpath="${CPATH:-}" _sc_cpath_set="${CPATH+1}"
-      _sc_lpath="${LIBRARY_PATH:-}" _sc_lpath_set="${LIBRARY_PATH+1}"
-      export _sc_sdkroot _sc_sdkroot_set _sc_cpath _sc_cpath_set
-      export _sc_lpath _sc_lpath_set
-      exec /usr/bin/python3 -I -c "
+    export _sc_dd="${DEVELOPER_DIR:-}" _sc_dd_set="${DEVELOPER_DIR+1}"
+    unset DEVELOPER_DIR
+    # The CPython startup rewrites a C locale: with LC_ALL absent and
+    # LC_CTYPE C or POSIX, PEP 538 coercion sets LC_CTYPE=C.UTF-8 in
+    # the environment, and the exec below would hand that rewrite to
+    # the engine. The program puts the three locale variables back.
+    export _sc_lc_all="${LC_ALL:-}" _sc_lc_all_set="${LC_ALL+1}"
+    export _sc_lc_ctype="${LC_CTYPE:-}" _sc_lc_ctype_set="${LC_CTYPE+1}"
+    export _sc_lang="${LANG:-}" _sc_lang_set="${LANG+1}"
+    # xcrun, behind the python3 shim, injects SDKROOT, CPATH, and
+    # LIBRARY_PATH when the caller left them unset -- a compiler
+    # environment the caller never chose. The program restores these too.
+    export _sc_sdkroot="${SDKROOT:-}" _sc_sdkroot_set="${SDKROOT+1}"
+    export _sc_cpath="${CPATH:-}" _sc_cpath_set="${CPATH+1}"
+    export _sc_lpath="${LIBRARY_PATH:-}" _sc_lpath_set="${LIBRARY_PATH+1}"
+    exec /usr/bin/python3 -I -c '
 import os, signal, sys, time
 signal.signal(signal.SIGINT, signal.SIG_DFL)
 signal.signal(signal.SIGQUIT, signal.SIG_DFL)
 signal.signal(signal.SIGPIPE, signal.SIG_DFL)
 signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
-pending = os.environ.pop(\"SCODE_PENDING_INT_FILE\", \"\")
-busy = os.environ.pop(\"SCODE_TRAP_BUSY\", \"\")
-_dd_set = os.environ.pop(\"_sc_dd_set\", \"\")
-_dd = os.environ.pop(\"_sc_dd\", \"\")
+pending = os.environ.pop("SCODE_PENDING_INT_FILE", "")
+busy = os.environ.pop("SCODE_TRAP_BUSY", "")
+_dd_set = os.environ.pop("_sc_dd_set", "")
+_dd = os.environ.pop("_sc_dd", "")
 if _dd_set:
-    os.environ[\"DEVELOPER_DIR\"] = _dd
+    os.environ["DEVELOPER_DIR"] = _dd
 
 # PEP 538: with LC_ALL absent the interpreter rewrote a C locale to
 # C.UTF-8 in this environment at startup. Put the three locale
 # variables back as the caller had them (present, absent, or empty)
 # before the exec.
-_lcs = ((\"LC_ALL\", \"_sc_lc_all\", \"_sc_lc_all_set\"),
-        (\"LC_CTYPE\", \"_sc_lc_ctype\", \"_sc_lc_ctype_set\"),
-        (\"LANG\", \"_sc_lang\", \"_sc_lang_set\"))
+_lcs = (("LC_ALL", "_sc_lc_all", "_sc_lc_all_set"),
+        ("LC_CTYPE", "_sc_lc_ctype", "_sc_lc_ctype_set"),
+        ("LANG", "_sc_lang", "_sc_lang_set"))
 for _name, _carrier, _bit in _lcs:
-    _had = os.environ.pop(_bit, \"\")
-    _value = os.environ.pop(_carrier, \"\")
+    _had = os.environ.pop(_bit, "")
+    _value = os.environ.pop(_carrier, "")
     if _had:
         os.environ[_name] = _value
     else:
@@ -1875,12 +2142,12 @@ for _name, _carrier, _bit in _lcs:
 # The xcrun shim behind /usr/bin/python3 injects SDKROOT, CPATH, and
 # LIBRARY_PATH when they are absent. Put the compiler environment back
 # as the caller had it before the exec.
-_build = ((\"SDKROOT\", \"_sc_sdkroot\", \"_sc_sdkroot_set\"),
-          (\"CPATH\", \"_sc_cpath\", \"_sc_cpath_set\"),
-          (\"LIBRARY_PATH\", \"_sc_lpath\", \"_sc_lpath_set\"))
+_build = (("SDKROOT", "_sc_sdkroot", "_sc_sdkroot_set"),
+          ("CPATH", "_sc_cpath", "_sc_cpath_set"),
+          ("LIBRARY_PATH", "_sc_lpath", "_sc_lpath_set"))
 for _name, _carrier, _bit in _build:
-    _had = os.environ.pop(_bit, \"\")
-    _value = os.environ.pop(_carrier, \"\")
+    _had = os.environ.pop(_bit, "")
+    _value = os.environ.pop(_carrier, "")
     if _had:
         os.environ[_name] = _value
     else:
@@ -1895,7 +2162,7 @@ if pending:
         while busy and time.monotonic() < settle and os.path.isdir(busy):
             time.sleep(0.001)
         try:
-            with open(pending, \"rb\") as f:
+            with open(pending, "rb") as f:
                 queued = f.read(1)
         except OSError:
             queued = None
@@ -1910,92 +2177,20 @@ if pending:
 try:
     os.execvp(sys.argv[2], sys.argv[2:])
 except OSError as exc:
-    sys.exit(\"scode: engine exec failed: %s\" % exc)
-" -- "$@"
-    fi
-    # Without python3 the restore still cannot happen inside bash -- a
-    # signal ignored on entry stays ignored -- but perl can restore the
-    # same four dispositions and perform the same pending-INT read, and it
-    # ships on macOS and nearly every Linux host. The path is absolute
-    # like the python3 path: a PATH lookup here would run a project-supplied
-    # perl with host privileges, because this chain still runs before
-    # the sandbox starts. Only a host with neither interpreter loses a
-    # queued startup cancellation and keeps the ignored dispositions.
-    if [[ -x /usr/bin/perl ]]; then
-      printf "scode: /usr/bin/python3 is missing; restoring engine signals with perl\n" >&2 || true
-      # perl reads PERL5OPT, PERL5LIB, PERLLIB, and PERL5DB at startup,
-      # before any of the program below runs, so inherited values could
-      # load a module from the project with host privileges before the
-      # sandbox starts. The chain moves them to carrier names perl does
-      # not read, and the program restores them before the exec, so the
-      # engine still gets the environment the caller supplied, intact.
-      _sc_p5opt="${PERL5OPT:-}" _sc_p5lib="${PERL5LIB:-}"
-      _sc_plib="${PERLLIB:-}" _sc_p5db="${PERL5DB:-}"
-      # An empty value and an unset one both collapse to "" above, but
-      # they are different environment entries and the engine can tell
-      # them apart. The _set carriers carry the presence bit.
-      _sc_p5opt_set="${PERL5OPT+1}" _sc_p5lib_set="${PERL5LIB+1}"
-      _sc_plib_set="${PERLLIB+1}" _sc_p5db_set="${PERL5DB+1}"
-      export _sc_p5opt _sc_p5lib _sc_plib _sc_p5db
-      export _sc_p5opt_set _sc_p5lib_set _sc_plib_set _sc_p5db_set
-      unset PERL5OPT PERL5LIB PERLLIB PERL5DB
-      exec /usr/bin/perl -e "
-\$SIG{INT} = \"DEFAULT\";
-\$SIG{QUIT} = \"DEFAULT\";
-\$SIG{PIPE} = \"DEFAULT\";
-\$SIG{XFSZ} = \"DEFAULT\";
-my \$pending = delete \$ENV{\"SCODE_PENDING_INT_FILE\"};
-my \$busy = delete \$ENV{\"SCODE_TRAP_BUSY\"};
-if (\$pending) {
-    my \$queued = 0;
-    my \$settle = time() + 2;
-    while (1) {
-        # The mark is a directory the trap removes when its
-        # classification and record are done; wait for it to disappear
-        # so the read below cannot slip past the append.
-        while (\$busy && time() < \$settle && -d \$busy) {
-            select(undef, undef, undef, 0.001);
-        }
-        my \$n = undef;
-        if (open(my \$fh, \"<\", \$pending)) {
-            \$n = read(\$fh, my \$byte, 1);
-            close(\$fh);
-        }
-        \$queued = 1 if defined(\$n) && \$n > 0;
-        last if \$queued;
-        # A trap may have created the mark during the read; if one is
-        # still set, loop and read again. Past the deadline, proceed.
-        last if !(\$busy && time() < \$settle && -d \$busy);
-    }
-    if (\$queued) {
-        kill(\"INT\", \$\$);
-    }
- } # indented: the launcher test extracts this function up to a line that starts with }
-# The chain moved the startup-injection variables to carrier names
-# (perl reads them before this program runs); restore them so the
-# engine gets the environment the caller supplied, intact.
-foreach my \$p ([\"PERL5OPT\", \"_sc_p5opt\", \"_sc_p5opt_set\"], [\"PERL5LIB\", \"_sc_p5lib\", \"_sc_p5lib_set\"], [\"PERLLIB\", \"_sc_plib\", \"_sc_plib_set\"], [\"PERL5DB\", \"_sc_p5db\", \"_sc_p5db_set\"]) {
-    if (length(\$ENV{\$p->[2]})) {
-        \$ENV{\$p->[0]} = delete \$ENV{\$p->[1]};
-    } else {
-        delete \$ENV{\$p->[1]};
-    }
-    delete \$ENV{\$p->[2]};
- } # indented: the launcher test extracts this function up to a line that starts with }
-exec { \$ARGV[0] } @ARGV or die \"scode: engine exec failed: \$!\\n\";
-" -- "$@"
-    fi
-    # Nothing on this host can restore the engine signal
-    # dispositions (bash cannot un-ignore an inherited SIG_IGN), so
-    # the engine runs with Ctrl-C and broken-pipe signals ignored.
-    printf "scode: /usr/bin/python3 and perl are missing; the sandboxed command will ignore Ctrl-C and broken-pipe signals\n" >&2
-    unset SCODE_PENDING_INT_FILE SCODE_TRAP_BUSY
-    exec "$@"
-  ' scode-fd-guard "$@"
+    sys.exit("scode: engine exec failed: %s" % exc)
+' -- "$@"
+  fi
+  # Nothing on this host can restore the engine signal dispositions, so
+  # the engine runs with Ctrl-C and broken-pipe signals ignored.
+  printf 'scode: /usr/bin/python3 and perl are missing; the sandboxed command will ignore Ctrl-C and broken-pipe signals\n' >&2
+  unset SCODE_PENDING_INT_FILE SCODE_TRAP_BUSY
+  exec "$@"
 }
 # SCODE_COVERAGE_EXCLUDE_END
 
-# Print the canonical harness name, or return failure for an unknown command.
+# Set _sc_known_harness to the canonical harness name, or return failure for an
+# unknown command.
+_sc_known_harness=""
 is_known_harness() {
   local cmd="${1##*/}"
   local h package package_path
@@ -2007,7 +2202,7 @@ is_known_harness() {
   cmd="${cmd%.exe}"
   for h in "${KNOWN_HARNESSES[@]}"; do
     if [[ "$cmd" == "$h" ]]; then
-      printf '%s\n' "$h"
+      _sc_known_harness="$h"
       return 0
     fi
   done
@@ -2016,14 +2211,14 @@ is_known_harness() {
   package_path="${package_path##*/node_modules/}"
   for package in "${HARNESS_PACKAGES[@]}"; do
     if [[ "$package_path" == "${package%:*}/"* ]]; then
-      printf '%s\n' "${package##*:}"
+      _sc_known_harness="${package##*:}"
       return 0
     fi
   done
   # A resolved native-installer path ends in <directory>/<version number>.
   for package in "${HARNESS_VERSION_DIRS[@]}"; do
     if is_native_installer_file "$1" "${package##*:}"; then
-      printf '%s\n' "${package##*:}"
+      _sc_known_harness="${package##*:}"
       return 0
     fi
   done
@@ -2045,23 +2240,23 @@ is_native_installer_file() {
   return 1
 }
 
+# Leaves the result in _sc_unquoted.
+_sc_unquoted=""
 _strip_outer_quotes() {
   local tok="$1"
+  _sc_unquoted="$tok"
   if [[ ${#tok} -ge 2 ]]; then
     local first="${tok:0:1}"
     local last="${tok: -1}"
     if [[ ("$first" == '"' && "$last" == '"') || ("$first" == "'" && "$last" == "'") ]]; then
-      printf '%s\n' "${tok:1:${#tok}-2}"
-      return
+      _sc_unquoted="${tok:1:${#tok}-2}"
     fi
   fi
-  printf '%s\n' "$tok"
 }
 
 _is_assignment_token() {
-  local tok
-  tok="$(_strip_outer_quotes "$1")"
-  [[ "$tok" =~ ^[A-Za-z_][A-Za-z_0-9]*=.*$ ]]
+  _strip_outer_quotes "$1"
+  [[ "$_sc_unquoted" =~ ^[A-Za-z_][A-Za-z_0-9]*=.*$ ]]
 }
 
 _is_timeout_duration_token() {
@@ -2191,7 +2386,8 @@ _detect_harness_from_args() {
   local start=0
   while [[ $start -lt ${#argv[@]} ]]; do
     local tok
-    tok="$(_strip_outer_quotes "${argv[$start]}")"
+    _strip_outer_quotes "${argv[$start]}"
+    tok="$_sc_unquoted"
     if [[ "$tok" == "--" ]]; then
       (( start++ )); continue
     fi
@@ -2208,11 +2404,12 @@ _detect_harness_from_args() {
     argv=("${argv[@]:$start}")
   fi
 
-  local executable base harness
-  executable="$(_strip_outer_quotes "${argv[0]}")"
+  local executable base
+  _strip_outer_quotes "${argv[0]}"
+  executable="$_sc_unquoted"
   base="${executable##*/}"
-  if harness="$(is_known_harness "$executable")"; then
-    echo "$harness"
+  if is_known_harness "$executable"; then
+    DETECTED_HARNESS="$_sc_known_harness"
     return 0
   fi
 
@@ -2248,7 +2445,8 @@ _detect_harness_from_args() {
       local i
       for (( i=1; i<${#argv[@]}; i++ )); do
         local tok
-        tok="$(_strip_outer_quotes "${argv[$i]}")"
+        _strip_outer_quotes "${argv[$i]}"
+        tok="$_sc_unquoted"
         if [[ "$tok" == "--" ]]; then
           (( i++ ))
           if [[ $i -lt ${#argv[@]} ]]; then
@@ -2273,14 +2471,17 @@ _detect_harness_from_args() {
       local i consumed_positional=0
       for (( i=1; i<${#argv[@]}; i++ )); do
         local tok
-        tok="$(_strip_outer_quotes "${argv[$i]}")"
+        _strip_outer_quotes "${argv[$i]}"
+        tok="$_sc_unquoted"
         if [[ "$tok" == "--" ]]; then
           (( i++ ))
           # timeout and taskset still require their duration/mask positional
           # after the option delimiter.
-          if [[ $i -lt ${#argv[@]} && ( "$base" == "timeout" || "$base" == "taskset" ) ]] && \
-             _should_consume_wrapper_positional "$base" "$(_strip_outer_quotes "${argv[$i]}")"; then
-            (( i++ ))
+          if [[ $i -lt ${#argv[@]} && ( "$base" == "timeout" || "$base" == "taskset" ) ]]; then
+            _strip_outer_quotes "${argv[$i]}"
+            if _should_consume_wrapper_positional "$base" "$_sc_unquoted"; then
+              (( i++ ))
+            fi
           fi
           if [[ $i -lt ${#argv[@]} ]]; then
             if _detect_harness_from_args "${argv[@]:$i}"; then
@@ -2345,12 +2546,12 @@ _detect_harness_from_shell_words() {
 # Detect harness from COMMAND: direct/wrapper forms and shell wrappers
 # (bash/sh/zsh -c "...") so strict auto-allow works for common launch
 # patterns. The whole walk lives in _detect_harness_from_args, which
-# recurses into shell -c strings itself.
+# recurses into shell -c strings itself. Sets DETECTED_HARNESS.
 detect_harness() {
   # Native installers may resolve a named launcher to a version-number file.
   case "${REQUESTED_COMMAND[0]##*/}" in
-    claude|claude.exe) echo claude; return ;;
-    agy|agy.exe) echo agy; return ;;
+    claude|claude.exe) DETECTED_HARNESS=claude; return ;;
+    agy|agy.exe) DETECTED_HARNESS=agy; return ;;
   esac
   _detect_harness_from_args "${COMMAND[@]}"
 }
@@ -2399,6 +2600,8 @@ get_harness_config_paths() {
 }
 
 _contains_control_character() {
+  # Every locale has the ASCII controls; some add more, so bytes decide.
+  [[ "$1" == *[[:cntrl:]]* ]] || return 1
   local LC_ALL=C
   [[ "$1" =~ [[:cntrl:]] ]]
 }
@@ -2419,20 +2622,32 @@ validate_path() {
 
 # Escape a path for safe interpolation into SBPL (sandbox-exec) profiles.
 # SBPL strings are "double-quoted"; backslash and double-quote need escaping.
+# The result is left in _sc_sbpl. A path the profile cannot carry prints the error
+# and fails with an empty result; the caller decides whether the launch stops.
+_sc_sbpl=""
 sbpl_escape() {
-  local p="$1"
-  validate_path "$p"
-  p="${p//\\/\\\\}"
-  p="${p//\"/\\\"}"
-  printf '%s\n' "$p"
+  _sc_sbpl="$1"
+  if [[ -z "$_sc_sbpl" ]]; then
+    error "invalid path (empty)"
+    return 1
+  fi
+  if _contains_control_character "$_sc_sbpl"; then
+    error "invalid path (contains control characters)"
+    _sc_sbpl=""
+    return 1
+  fi
+  if [[ "$_sc_sbpl" == *[\\\"]* ]]; then
+    _sc_sbpl="${_sc_sbpl//\\/\\\\}"
+    _sc_sbpl="${_sc_sbpl//\"/\\\"}"
+  fi
+  return 0
 }
 
-# Anchor the whole filename. Use an ordinary SBPL string (not a #"" literal)
+# Leaves the escaped regex in _sc_sbpl. Anchor the whole filename. Use an ordinary SBPL string (not a #"" literal)
 # to quote paths containing double quotes. Repeat the class to make the
 # eight-character suffix explicit.
 staged_path_regex() {
   local path="$1" result="" char i
-  validate_path "$path"
   for ((i=0; i<${#path}; i++)); do
     char="${path:i:1}"
     case "$char" in
@@ -2460,29 +2675,57 @@ staged_grant_overlaps_block() {
   [[ "$suffix" =~ ^[0-9a-f]{8}$ ]]
 }
 
+# The profile is built in sections, joined by line breaks once at the end,
+# because it can be long. profile_begin closes the section in _sc_profile and
+# starts the next one; the emitters append to it. profile_trim drops the
+# trailing line breaks an emitter left.
+_sc_profile=""
+_sc_sections=()
+_sc_section_open=""
+profile_begin() {
+  [[ -z "$_sc_section_open" ]] || _sc_sections+=("$_sc_profile")
+  _sc_section_open=1
+  _sc_profile=""
+}
+profile_trim() {
+  while [[ "$_sc_profile" == *$'\n' ]]; do
+    _sc_profile="${_sc_profile%$'\n'}"
+  done
+}
+
+# Append a rule over one subtree to _sc_profile: OPENING, the path, and ")".
+emit_path_rule() {
+  sbpl_escape "$2" || true
+  _sc_profile+="$1"$'\n  (subpath "'"${_sc_sbpl}"$'")\n)\n'
+}
+
 emit_macos_staged_grants() {
-  local path
+  local path regex
   for path in ${ALL_ALLOWED_STAGED[@]+"${ALL_ALLOWED_STAGED[@]}"}; do
-    printf '\n; Explicit staged-file grant\n(allow file-read* file-write*\n'
-    echo '  (require-all'
-    echo '    (vnode-type REGULAR-FILE)'
-    printf '    (require-any (literal "%s") (regex "%s"))\n' \
-      "$(sbpl_escape "$path")" "$(staged_path_regex "$path")"
+    staged_path_regex "$path" || true
+    regex="$_sc_sbpl"
+    sbpl_escape "$path" || true
+    path="$_sc_sbpl"
+    _sc_profile+=$'\n; Explicit staged-file grant\n(allow file-read* file-write*\n'
+    _sc_profile+=$'  (require-all\n    (vnode-type REGULAR-FILE)\n'
+    _sc_profile+="    (require-any (literal \"${path}\") (regex \"${regex}\"))"$'\n'
     # Keep the final project read-only invariant, even for explicit grants.
     if [[ "$FS_MODE" == ro ]]; then
-      printf '    (require-not (subpath "%s"))\n' "$(sbpl_escape "$PROJECT_DIR")"
+      sbpl_escape "$PROJECT_DIR" || true
+      _sc_profile+="    (require-not (subpath \"${_sc_sbpl}\"))"$'\n'
     fi
-    echo '  ))'
+    _sc_profile+=$'  ))\n'
     if [[ "$FS_MODE" == ro ]]; then
-      printf '(allow file-read* (require-all (vnode-type REGULAR-FILE) (require-any (literal "%s") (regex "%s"))))\n' \
-        "$(sbpl_escape "$path")" "$(staged_path_regex "$path")"
+      _sc_profile+="(allow file-read* (require-all (vnode-type REGULAR-FILE) (require-any (literal \"${path}\") (regex \"${regex}\"))))"$'\n'
     fi
   done
 }
 
-# Expand ~ and resolve path in the current shell context.
+# Expand ~ and anchor a relative path to the invoking directory. Sets
+# _sc_absolute_path; expand_path also resolves it.
 # Used for --cwd, --config, --log, and SCODE_CONFIG.
-expand_path() {
+_sc_absolute_path=""
+absolute_path_var() {
   local p="$1"
   validate_path "$p"
   if [[ "$p" =~ ^~(/|$) ]]; then
@@ -2491,39 +2734,60 @@ expand_path() {
   if [[ "$p" != /* ]]; then
     p="${PWD}/${p}"
   fi
-  _realpath "$p"
+  _sc_absolute_path="$p"
+}
+expand_path() {
+  absolute_path_var "$1"
+  _realpath "$_sc_absolute_path"
 }
 
 # Resolve an output path without following its final component. Log creation
 # must be able to replace a pre-existing symlink instead of truncating its target.
+# Sets _sc_output_path.
+_sc_output_path=""
 expand_output_path() {
-  local p="$1"
-  validate_path "$p"
-  if [[ "$p" =~ ^~(/|$) ]]; then
-    p="${HOME}${p:1}"
-  fi
-  if [[ "$p" != /* ]]; then
-    p="${PWD}/${p}"
-  fi
   local parent base
-  parent="$(_realpath "$(dirname "$p")")"
-  base="$(basename "$p")"
-  printf '%s/%s\n' "${parent%/}" "$base"
+  absolute_path_var "$1"
+  # The parent of a canonical path is canonical.
+  if realpath_known "$_sc_absolute_path" && [[ "$_sc_realpath" == "$_sc_absolute_path" ]]; then
+    _sc_output_path="$_sc_absolute_path"
+    return 0
+  fi
+  case "$_sc_absolute_path" in
+    */)
+      parent="$(dirname "$_sc_absolute_path")"
+      base="$(basename "$_sc_absolute_path")"
+      ;;
+    *)
+      parent_path_var "$_sc_absolute_path"
+      parent="$_sc_parent_path"
+      base="${_sc_absolute_path##*/}"
+      ;;
+  esac
+  realpath_var "$parent" || _sc_realpath=""
+  _sc_output_path="${_sc_realpath%/}/${base}"
 }
 
 # Resolve sandbox access paths (--block/--allow and config blocked/allowed).
 # Relative paths are anchored to PROJECT_DIR so results do not depend on caller PWD.
-resolve_access_path() {
-  local p="$1"
-  local base_dir="$2"
-  validate_path "$p"
-  if [[ "$p" =~ ^~(/|$) ]]; then
-    p="${HOME}${p:1}"
-  elif [[ "$p" != /* ]]; then
-    p="${base_dir}/${p}"
+# Sets _sc_resolved_access_path. A path that cannot be resolved (a link cycle)
+# prints the error and leaves it empty.
+_sc_access_path=""
+access_path_var() {
+  _sc_access_path="$1"
+  if [[ "$_sc_access_path" =~ ^~(/|$) ]]; then
+    _sc_access_path="${HOME}${_sc_access_path:1}"
+  elif [[ "$_sc_access_path" != /* ]]; then
+    _sc_access_path="$2/${_sc_access_path}"
   fi
-  p="$(_realpath "$p")"
-  normalize_match_path "$p"
+}
+_sc_resolved_access_path=""
+resolve_access_path_var() {
+  validate_path "$1"
+  access_path_var "$1" "$2"
+  realpath_var "$_sc_access_path" || _sc_realpath=""
+  normalize_match_path_var "$_sc_realpath"
+  _sc_resolved_access_path="$NORMALIZED_MATCH_PATH"
 }
 
 # Parse a scalar/list YAML value with optional inline comments.
@@ -2531,7 +2795,8 @@ resolve_access_path() {
 # - Unquoted: strip " <spaces>#comment" and trailing whitespace.
 # - Double-quoted: keep literal content (including " # "), allow trailing comment.
 # - Single-quoted: keep literal content (including " # "), allow trailing comment.
-# Returns non-zero for malformed quoted values.
+# Sets _sc_yaml_value. Returns non-zero for malformed quoted values.
+_sc_yaml_value=""
 parse_yaml_value() {
   local raw="$1"
   local double_quoted_re='^"(([^"\\]|\\.)*)"[[:space:]]*(#.*)?$'
@@ -2542,7 +2807,7 @@ parse_yaml_value() {
 
   if [[ "$raw" == \"* ]]; then
     if [[ "$raw" =~ $double_quoted_re ]]; then
-      printf '%s\n' "${BASH_REMATCH[1]}"
+      _sc_yaml_value="${BASH_REMATCH[1]}"
       return 0
     fi
     return 1
@@ -2550,9 +2815,9 @@ parse_yaml_value() {
 
   if [[ "$raw" == \'* ]]; then
     if [[ "$raw" =~ $single_quoted_re ]]; then
-      local _sqval="${BASH_REMATCH[1]}"
-      _sqval="$(printf '%s' "$_sqval" | /usr/bin/sed "s/''/'/g")"
-      printf '%s\n' "$_sqval"
+      local quote="'"
+      _sc_yaml_value="${BASH_REMATCH[1]}"
+      _sc_yaml_value="${_sc_yaml_value//$quote$quote/$quote}"
       return 0
     fi
     return 1
@@ -2560,11 +2825,25 @@ parse_yaml_value() {
 
   raw="${raw%%[[:space:]]#*}"
   raw="${raw%"${raw##*[![:space:]]}"}"
-  printf '%s\n' "$raw"
+  _sc_yaml_value="$raw"
+}
+
+# Set _sc_config_size to the size of FILE in bytes, or to the limit plus one when
+# it is larger. A file with a NUL byte is measured by wc: the shell cannot
+# hold one.
+_sc_config_size=""
+config_size_var() {
+  local LC_ALL=C content=""
+  if IFS= read -r -d '' -n $((MAX_CONFIG_FILE_BYTES + 1)) content < "$1" && \
+     [[ ${#content} -le "$MAX_CONFIG_FILE_BYTES" ]]; then
+    _sc_config_size="$(/usr/bin/wc -c < "$1" | tr -d '[:space:]')"
+  else
+    _sc_config_size="${#content}"
+  fi
 }
 
 # Parse YAML config (simple key: value and list parsing).
-# Usage: parse_config <file> <prefix>
+# Usage: parse_config <file> <prefix> [<descriptor> <size>]
 #   Writes scalars to <PREFIX>_NET, <PREFIX>_STRICT, etc.
 #   Appends lists to <PREFIX>_BLOCKED, _ALLOWED, _ALLOWED_RO, _ALLOWED_STAGED.
 # Safety: eval is used below to set dynamic variables (for example,
@@ -2585,11 +2864,10 @@ parse_config() {
     cfg_input="/dev/fd/${cfg_fd}"
   fi
 
-  local cfg_size
-  if [[ -n "$cfg_fd" ]]; then
-    cfg_size="$(_stat_field size "$cfg_input")"
-  else
-    cfg_size="$(/usr/bin/wc -c < "${cfg_file}" | tr -d '[:space:]')"
+  local cfg_size="${4:-}"
+  if [[ -z "$cfg_fd" ]]; then
+    config_size_var "$cfg_file"
+    cfg_size="$_sc_config_size"
   fi
   if [[ ! "$cfg_size" =~ ^[0-9]+$ || "$cfg_size" -gt "$MAX_CONFIG_FILE_BYTES" ]]; then
     error "config file exceeds ${MAX_CONFIG_FILE_BYTES} bytes: ${cfg_file}"
@@ -2601,7 +2879,8 @@ parse_config() {
   while IFS= read -r line || [[ -n "$line" ]]; do
     line_no=$((line_no + 1))
     # Strip trailing carriage return (CRLF files)
-    line="${line%$'\r'}"
+    # Only when there is one: on a line of 1 MB the removal alone takes a minute.
+    [[ "$line" != *$'\r' ]] || line="${line%$'\r'}"
     [[ "$line" =~ ^[[:space:]]*# ]] && continue
     [[ -z "${line//[[:space:]]/}" ]] && continue
 
@@ -2622,10 +2901,11 @@ parse_config() {
     if [[ "$line" =~ ^[[:space:]]*([a-z_]+):[[:space:]]+(.+)$ ]]; then
       local key="${BASH_REMATCH[1]}"
       local val="${BASH_REMATCH[2]}"
-      if ! val="$(parse_yaml_value "$val")"; then
+      if ! parse_yaml_value "$val"; then
         error "invalid config at line ${line_no}: malformed quoted value (${cfg_file})"
         exit 1
       fi
+      val="$_sc_yaml_value"
       case "$key" in
         net)
           case "$val" in
@@ -2713,10 +2993,11 @@ parse_config() {
           error "invalid config at line ${line_no}: unquoted list item contains ' #' (quote the value to include '#') (${cfg_file})"
           exit 1
         fi
-        if ! value="$(parse_yaml_value "$value")"; then
+        if ! parse_yaml_value "$value"; then
           error "invalid config at line ${line_no}: malformed quoted list item (${cfg_file})"
           exit 1
         fi
+        value="$_sc_yaml_value"
       fi
       if [[ -z "$value" ]]; then
         error "invalid config at line ${line_no}: empty list item (${cfg_file})"
@@ -2750,14 +3031,20 @@ parse_config() {
 # Check whether a path is covered by an allow list.
 # Firewall-style behavior: allowing a parent path allows all descendants.
 is_allowed_in_list() {
-  local check="$1"
+  local check a
+  normalize_match_path_var "$1"
+  check="$NORMALIZED_MATCH_PATH"
   shift
-  local a
+  [[ -n "$check" ]] || return 1
   for a in "$@"; do
     [[ -z "$a" ]] && continue
-    if is_same_or_descendant_path "$check" "$a"; then
-      return 0
-    fi
+    case "$a" in
+      //*|*/)
+        normalize_match_path_var "$a"
+        a="$NORMALIZED_MATCH_PATH"
+        ;;
+    esac
+    [[ "$check" == "$a" || "$check" == "${a%/}/"* ]] && return 0
   done
   return 1
 }
@@ -2765,7 +3052,8 @@ is_allowed_in_list() {
 # Any allow (config or CLI)
 is_allowed() {
   [[ ${ALL_ALLOWED[0]+_} ]] || return 1
-  is_allowed_in_list "$1" "${ALL_ALLOWED[@]}"
+  normalize_match_path_var "$1"
+  path_is_under allowed "$NORMALIZED_MATCH_PATH"
 }
 
 # CLI allow only (used to keep CLI --block higher precedence than config allows)
@@ -2880,9 +3168,11 @@ scrub_env() {
   fi
 }
 
-# Escape a string for JSON value embedding (no surrounding quotes).
+# Escape a string for JSON value embedding (no surrounding quotes) into
+# _sc_json_escaped.
 # Handles backslash, double quote, and C0 control characters (U+0001–U+001F)
 # as required by RFC 8259 §7. U+0000 (NUL) cannot appear in bash strings.
+_sc_json_escaped=""
 json_escape() {
   local s="$1"
   s="${s//\\/\\\\}"        # backslash first (before other escapes add backslashes)
@@ -2892,6 +3182,8 @@ json_escape() {
   s="${s//$'\t'/\\t}"      # tab
   s="${s//$'\b'/\\b}"      # backspace
   s="${s//$'\f'/\\f}"      # form feed
+  _sc_json_escaped="$s"
+  [[ "$s" == *[[:cntrl:]]* ]] || return 0
   # Remaining C0 controls (0x00-0x1F) that lack short escapes → \uXXXX
   local result="" i ch ord hex
   for (( i=0; i<${#s}; i++ )); do
@@ -2904,7 +3196,7 @@ json_escape() {
       result+="$ch"
     fi
   done
-  printf '%s' "$result"
+  _sc_json_escaped="$result"
 }
 
 # Escape controls for the human-readable single-line log header without
@@ -2927,11 +3219,14 @@ write_log_header_json() {
   local timestamp command_str command_legacy cwd_str log_dir tmp_log
 
   timestamp="$(date '+%Y-%m-%dT%H:%M:%S%z')"
-  command_str="$(json_escape "${REQUESTED_COMMAND[*]}")"
+  json_escape "${REQUESTED_COMMAND[*]}"
+  command_str="$_sc_json_escaped"
   command_legacy="$(legacy_log_escape "${REQUESTED_COMMAND[*]}")"
-  cwd_str="$(json_escape "${PROJECT_DIR}")"
+  json_escape "${PROJECT_DIR}"
+  cwd_str="$_sc_json_escaped"
 
-  log_dir="$(dirname "${log_file}")"
+  parent_path_var "$log_file"
+  log_dir="$_sc_parent_path"
   if ! tmp_log="$(umask 077; mktemp "${log_dir}/.scode-log.XXXXXX")"; then
     error "failed to create log file in: ${log_dir}"
     return 1
@@ -2944,7 +3239,8 @@ write_log_header_json() {
     local argv_first=1
     for _arg in "${REQUESTED_COMMAND[@]}"; do
       [[ "$argv_first" -eq 1 ]] && argv_first=0 || printf ','
-      printf '"%s"' "$(json_escape "$_arg")"
+      json_escape "$_arg"
+      printf '"%s"' "$_sc_json_escaped"
     done
     printf '],"cwd":"%s"' "$cwd_str"
 
@@ -2953,9 +3249,8 @@ write_log_header_json() {
     local first=1
     for _i in "${!ALL_BLOCKED[@]}"; do
       [[ "$first" -eq 1 ]] && first=0 || printf ','
-      printf '{"source":"%s","path":"%s"}' \
-        "$(json_escape "${ALL_BLOCKED_SOURCES[$_i]}")" \
-        "$(json_escape "${ALL_BLOCKED[$_i]}")"
+      json_escape "${ALL_BLOCKED[$_i]}"
+      printf '{"source":"%s","path":"%s"}' "${ALL_BLOCKED_SOURCES[$_i]}" "$_sc_json_escaped"
     done
     printf ']'
 
@@ -2964,11 +3259,13 @@ write_log_header_json() {
     first=1
     for _i in "${!ALL_ALLOWED[@]}"; do
       [[ "$first" -eq 1 ]] && first=0 || printf ','
-      printf '"%s"' "$(json_escape "${ALL_ALLOWED[$_i]}")"
+      json_escape "${ALL_ALLOWED[$_i]}"
+      printf '"%s"' "$_sc_json_escaped"
     done
     for _i in "${!HARNESS_STRICT_RO[@]}"; do
       [[ "$first" -eq 1 ]] && first=0 || printf ','
-      printf '"%s"' "$(json_escape "${HARNESS_STRICT_RO[$_i]}")"
+      json_escape "${HARNESS_STRICT_RO[$_i]}"
+      printf '"%s"' "$_sc_json_escaped"
     done
     printf ']'
 
@@ -2976,7 +3273,8 @@ write_log_header_json() {
     first=1
     for _i in "${!ALL_ALLOWED_RO[@]}"; do
       [[ "$first" -eq 1 ]] && first=0 || printf ','
-      printf '"%s"' "$(json_escape "${ALL_ALLOWED_RO[$_i]}")"
+      json_escape "${ALL_ALLOWED_RO[$_i]}"
+      printf '"%s"' "$_sc_json_escaped"
     done
     printf ']'
 
@@ -2984,7 +3282,8 @@ write_log_header_json() {
     first=1
     for _i in "${!ALL_ALLOWED_STAGED[@]}"; do
       [[ "$first" -eq 1 ]] && first=0 || printf ','
-      printf '"%s"' "$(json_escape "${ALL_ALLOWED_STAGED[$_i]}")"
+      json_escape "${ALL_ALLOWED_STAGED[$_i]}"
+      printf '"%s"' "$_sc_json_escaped"
     done
     printf ']'
 
@@ -3444,40 +3743,61 @@ audit_watch() {
 # path met while its links resolve, and the canonical target.
 # ALL_BLOCKED_SPELLINGS holds them per block, newline-separated, in parallel
 # with ALL_BLOCKED; an unset entry falls back to the block path itself.
-MACOS_BLOCK_SPELLINGS=()
+# macos_block_spellings INDEX splits an entry once and sets _sc_spellings_from and
+# _sc_spellings_end: its spellings are _sc_block_spellings from the first of these up
+# to, and not including, the second. The policy loops below visit every pair
+# of a block and a grant, so they index this array and call nothing per pair.
+_sc_block_spellings=()
+_sc_block_spellings_from=()
+_sc_block_spellings_end=()
+_sc_spellings_from=""
+_sc_spellings_end=""
 macos_block_spellings() {
-  local index="$1" joined line
-  MACOS_BLOCK_SPELLINGS=()
-  joined="${ALL_BLOCKED_SPELLINGS[$index]:-}"
-  if [[ -z "$joined" ]]; then
-    [[ -n "${ALL_BLOCKED[$index]:-}" ]] && MACOS_BLOCK_SPELLINGS=("${ALL_BLOCKED[$index]}")
+  local index="$1" joined
+  _sc_spellings_from="${_sc_block_spellings_from[$index]:-}"
+  if [[ -n "$_sc_spellings_from" ]]; then
+    _sc_spellings_end="${_sc_block_spellings_end[$index]}"
     return 0
   fi
-  while IFS= read -r line; do
-    [[ -n "$line" ]] && MACOS_BLOCK_SPELLINGS+=("$line")
-  done <<< "$joined"
-  return 0
+  _sc_spellings_from=${#_sc_block_spellings[@]}
+  joined="${ALL_BLOCKED_SPELLINGS[$index]:-}"
+  [[ -n "$joined" ]] || joined="${ALL_BLOCKED[$index]:-}"
+  while [[ -n "$joined" ]]; do
+    [[ -n "${joined%%$'\n'*}" ]] && _sc_block_spellings+=("${joined%%$'\n'*}")
+    [[ "$joined" == *$'\n'* ]] || break
+    joined="${joined#*$'\n'}"
+  done
+  _sc_spellings_end=${#_sc_block_spellings[@]}
+  _sc_block_spellings_from[index]="$_sc_spellings_from"
+  _sc_block_spellings_end[index]="$_sc_spellings_end"
 }
 
-# Fork-free hierarchy tests for normalized absolute paths.
+# Fork-free hierarchy test for normalized absolute paths.
 _path_same_or_under() {
   [[ "$1" == "$2" || "$1" == "${2%/}/"* ]]
 }
-_path_strictly_under() {
-  [[ "$1" != "$2" && "$1" == "${2%/}/"* ]]
+
+# The spellings of every block as a set.
+_sc_spellings_set="" _sc_spellings_above=""
+macos_all_spellings() {
+  local i
+  [[ -z "$_sc_spellings_set" ]] || return 0
+  for i in "${!ALL_BLOCKED[@]}"; do
+    [[ -z "${ALL_BLOCKED[$i]}" ]] || macos_block_spellings "$i"
+  done
+  paths_to_set ${_sc_block_spellings[@]+"${_sc_block_spellings[@]}"}
+  _sc_spellings_set="$_sc_set" _sc_spellings_above="$_sc_above"
 }
 
 # macos_path_in_block PATH INDEX [strict]: PATH is the same as (unless
 # strict) or inside a spelling of block INDEX.
 macos_path_in_block() {
-  local path="$1" index="$2" mode="${3:-same}" spelling
-  macos_block_spellings "$index"
-  for spelling in ${MACOS_BLOCK_SPELLINGS[@]+"${MACOS_BLOCK_SPELLINGS[@]}"}; do
-    if [[ "$mode" == "strict" ]]; then
-      _path_strictly_under "$path" "$spelling" && return 0
-    else
-      _path_same_or_under "$path" "$spelling" && return 0
-    fi
+  local path="$1" mode="${3:-same}" k spelling
+  macos_block_spellings "$2"
+  for ((k=_sc_spellings_from; k<_sc_spellings_end; k++)); do
+    spelling="${_sc_block_spellings[$k]}"
+    [[ "$path" == "${spelling%/}/"* && "$path" != "$spelling" ]] && return 0
+    [[ "$mode" != "strict" && "$path" == "$spelling" ]] && return 0
   done
   return 1
 }
@@ -3486,60 +3806,89 @@ macos_path_in_block() {
 # exceptions are part of the predicate, so repeating this deny cannot revoke
 # them. A different retained block still applies its own predicate; an allow
 # inside one block does not lift another block reached through a link.
+_sc_block_deny_rules=()
 emit_macos_block_deny() {
-  local index="$1" project_dir="${2:-}" spelling dir operation
-  local -a exceptions=() staged_exceptions=() operations=('file-read* file-write* process-exec')
+  local index="$1" project_dir="${2:-}" spelling dir operation k exempt=0 text="" conditions="" staged=""
+  local -a operations=('file-read* file-write* process-exec')
   if [[ -n "$project_dir" ]] && macos_block_exempts_project "$index" "$project_dir"; then
-    exceptions+=("$project_dir")
+    exempt=1
   fi
+  # A block is denied again after each group of grants that could reopen it.
+  # Its rule is the same each time.
+  if [[ -n "${_sc_block_deny_rules[index * 2 + exempt]:-}" ]]; then
+    _sc_profile+="${_sc_block_deny_rules[index * 2 + exempt]}"
+    return 0
+  fi
+  macos_block_spellings "$index"
+  [[ "$_sc_spellings_from" -lt "$_sc_spellings_end" ]] || return 0
+  if [[ "$exempt" -eq 1 ]]; then
+    sbpl_escape "$project_dir" || true
+    conditions+="    (require-not (subpath \"${_sc_sbpl}\"))"$'\n'
+  fi
+  # One search per spelling tells whether any grant lies inside it.
+  local inside=0 inside_ro=0
+  for ((k=_sc_spellings_from; k<_sc_spellings_end; k++)); do
+    spelling="${_sc_block_spellings[$k]}"
+    [[ "$_sc_allowed_above" != *$'\n'"$spelling"$'\n'* ]] || inside=1
+    if [[ "$_sc_allowed_ro_above" == *$'\n'"$spelling"$'\n'* ]] || path_is_under allowed_ro "$spelling"; then
+      inside_ro=1
+    fi
+  done
   for dir in ${ALL_ALLOWED[@]+"${ALL_ALLOWED[@]}"}; do
+    [[ "$inside" -eq 1 ]] || break
     [[ -n "$dir" ]] || continue
-    macos_path_in_block "$dir" "$index" strict && exceptions+=("$dir")
+    for ((k=_sc_spellings_from; k<_sc_spellings_end; k++)); do
+      spelling="${_sc_block_spellings[$k]}"
+      [[ "$dir" == "${spelling%/}/"* && "$dir" != "$spelling" ]] || continue
+      sbpl_escape "$dir" || true
+      conditions+="    (require-not (subpath \"${_sc_sbpl}\"))"$'\n'
+      break
+    done
   done
   # Read-only exceptions receive a final write cap after every writable rule.
   for dir in ${ALL_ALLOWED_RO[@]+"${ALL_ALLOWED_RO[@]}"}; do
-    macos_path_in_block "$dir" "$index" && exceptions+=("$dir")
-  done
-  for dir in ${ALL_ALLOWED_STAGED[@]+"${ALL_ALLOWED_STAGED[@]}"}; do
-    macos_block_spellings "$index"
-    for spelling in ${MACOS_BLOCK_SPELLINGS[@]+"${MACOS_BLOCK_SPELLINGS[@]}"}; do
-      if staged_grant_overlaps_block "$dir" "$spelling"; then
-        staged_exceptions+=("$dir")
-        break
-      fi
+    [[ "$inside_ro" -eq 1 ]] || break
+    for ((k=_sc_spellings_from; k<_sc_spellings_end; k++)); do
+      spelling="${_sc_block_spellings[$k]}"
+      [[ "$dir" == "$spelling" || "$dir" == "${spelling%/}/"* ]] || continue
+      sbpl_escape "$dir" || true
+      conditions+="    (require-not (subpath \"${_sc_sbpl}\"))"$'\n'
+      break
     done
   done
-  macos_block_spellings "$1"
-  [[ ${MACOS_BLOCK_SPELLINGS[0]+_} ]] || return 0
+  for dir in ${ALL_ALLOWED_STAGED[@]+"${ALL_ALLOWED_STAGED[@]}"}; do
+    for ((k=_sc_spellings_from; k<_sc_spellings_end; k++)); do
+      staged_grant_overlaps_block "$dir" "${_sc_block_spellings[$k]}" || continue
+      sbpl_escape "$dir" || true
+      staged+="    (require-not (require-all (vnode-type REGULAR-FILE) (require-any (literal \"${_sc_sbpl}\")"
+      staged_path_regex "$dir" || true
+      staged+=" (regex \"${_sc_sbpl}\"))))"$'\n'
+      break
+    done
+  done
   # Staged grants carve out data access only. Keep execution blocked even
   # when the name matches a writable regular file or staging sibling.
-  if [[ ${staged_exceptions[0]+_} ]]; then
+  if [[ -n "$staged" ]]; then
     operations=('file-read* file-write*' process-exec)
   fi
   for operation in "${operations[@]}"; do
-    echo "(deny $operation"
-    if [[ ${exceptions[0]+_} || ${staged_exceptions[0]+_} ]]; then
-      echo "  (require-all"
-      echo "    (require-any"
+    text+="(deny ${operation}"$'\n'
+    if [[ -n "$conditions$staged" ]]; then
+      text+=$'  (require-all\n    (require-any\n'
     fi
-    for spelling in "${MACOS_BLOCK_SPELLINGS[@]}"; do
-      printf '  (subpath "%s")\n' "$(sbpl_escape "$spelling")"
+    for ((k=_sc_spellings_from; k<_sc_spellings_end; k++)); do
+      sbpl_escape "${_sc_block_spellings[$k]}" || true
+      text+="  (subpath \"${_sc_sbpl}\")"$'\n'
     done
-    if [[ ${exceptions[0]+_} || ${staged_exceptions[0]+_} ]]; then
-      echo "    )"
-      for dir in ${exceptions[@]+"${exceptions[@]}"}; do
-        printf '    (require-not (subpath "%s"))\n' "$(sbpl_escape "$dir")"
-      done
-      if [[ "$operation" != process-exec ]]; then
-        for dir in ${staged_exceptions[@]+"${staged_exceptions[@]}"}; do
-          printf '    (require-not (require-all (vnode-type REGULAR-FILE) (require-any (literal "%s") (regex "%s"))))\n' \
-            "$(sbpl_escape "$dir")" "$(staged_path_regex "$dir")"
-        done
-      fi
-      echo "  )"
+    if [[ -n "$conditions$staged" ]]; then
+      text+=$'    )\n'"$conditions"
+      [[ "$operation" == process-exec ]] || text+="$staged"
+      text+=$'  )\n'
     fi
-    echo ")"
+    text+=$')\n'
   done
+  _sc_block_deny_rules[index * 2 + exempt]="$text"
+  _sc_profile+="$text"
 }
 
 # A built-in parent never revokes the selected project after its grant.
@@ -3555,23 +3904,20 @@ macos_block_exempts_project() {
 # including a link's resolved target. Every restoration keeps the project
 # exception, even when another spelling of its built-in parent is in a grant.
 emit_macos_redeny_inside() {
-  local project_dir="$1" i spelling grant hit
+  local project_dir="$1" i k
   shift
   [[ $# -gt 0 ]] || return 0
+  paths_to_set "$@"
+  _sc_grants_set="$_sc_set" _sc_grants_above="$_sc_above"
   for i in "${!ALL_BLOCKED[@]}"; do
     [[ -n "${ALL_BLOCKED[$i]}" ]] || continue
     macos_block_spellings "$i"
-    hit=0
-    for spelling in ${MACOS_BLOCK_SPELLINGS[@]+"${MACOS_BLOCK_SPELLINGS[@]}"}; do
-      for grant in "$@"; do
-        [[ -n "$grant" ]] || continue
-        if _path_strictly_under "$spelling" "$grant"; then
-          hit=1
-          break 2
-        fi
-      done
+    for ((k=_sc_spellings_from; k<_sc_spellings_end; k++)); do
+      if path_is_under grants "${_sc_block_spellings[$k]}" strict; then
+        emit_macos_block_deny "$i" "$project_dir"
+        break
+      fi
     done
-    [[ "$hit" -eq 1 ]] && emit_macos_block_deny "$i" "$project_dir"
   done
   return 0
 }
@@ -3597,29 +3943,28 @@ macos_path_in_any_block() {
 # Explicit child allows are granted again. Automatic harness state cannot
 # reopen a built-in block. Project selection retains default-mode precedence.
 emit_macos_strict_builtin_blocks() {
-  local project_dir="$1" i spelling grant dir hit
-  local -a grants=("$project_dir") denied=() restored=()
-  grants+=(${ALL_ALLOWED[@]+"${ALL_ALLOWED[@]}"})
-  grants+=(${ALL_ALLOWED_RO[@]+"${ALL_ALLOWED_RO[@]}"})
-  grants+=(${HARNESS_STRICT_RO[@]+"${HARNESS_STRICT_RO[@]}"})
+  local project_dir="$1" i k spelling grant dir hit
+  local -a denied=() restored=()
+  paths_to_set "$project_dir" ${ALL_ALLOWED[@]+"${ALL_ALLOWED[@]}"} \
+    ${ALL_ALLOWED_RO[@]+"${ALL_ALLOWED_RO[@]}"} ${HARNESS_STRICT_RO[@]+"${HARNESS_STRICT_RO[@]}"}
+  _sc_grants_set="$_sc_set" _sc_grants_above="$_sc_above"
   for i in "${!ALL_BLOCKED[@]}"; do
     [[ -n "${ALL_BLOCKED[$i]}" ]] || continue
     case "${ALL_BLOCKED_SOURCES[$i]:-default}" in config|project|cli|defense) continue ;; esac
     macos_block_spellings "$i"
     hit=0
-    for spelling in ${MACOS_BLOCK_SPELLINGS[@]+"${MACOS_BLOCK_SPELLINGS[@]}"}; do
-      for grant in "${grants[@]}"; do
-        [[ -n "$grant" ]] || continue
-        if _path_strictly_under "$spelling" "$grant"; then
-          hit=1
-          break 2
-        fi
-      done
+    for ((k=_sc_spellings_from; k<_sc_spellings_end; k++)); do
+      spelling="${_sc_block_spellings[$k]}"
+      if path_is_under grants "$spelling" strict; then
+        hit=1
+        break
+      fi
     done
     # Internal grants do not lift built-ins, even at an exact grant root.
     # Include the private temp directory as well as system read grants.
     if [[ "$hit" -eq 0 ]]; then
-      for spelling in ${MACOS_BLOCK_SPELLINGS[@]+"${MACOS_BLOCK_SPELLINGS[@]}"}; do
+      for ((k=_sc_spellings_from; k<_sc_spellings_end; k++)); do
+        spelling="${_sc_block_spellings[$k]}"
         for grant in "${DARWIN_STRICT_SYSTEM_PATHS[@]}" "${SAFE_DARWIN_TMPDIR:-}"; do
           [[ -n "$grant" ]] || continue
           if _path_same_or_under "$spelling" "$grant"; then
@@ -3631,8 +3976,7 @@ emit_macos_strict_builtin_blocks() {
     fi
     [[ "$hit" -eq 1 ]] || continue
     if [[ ! ${denied[0]+_} ]]; then
-      echo ""
-      echo "; Built-in blocks inside granted paths"
+      _sc_profile+=$'\n; Built-in blocks inside granted paths\n'
     fi
     emit_macos_block_deny "$i" "$project_dir"
     denied+=("$i")
@@ -3642,7 +3986,7 @@ emit_macos_strict_builtin_blocks() {
   for dir in ${ALL_ALLOWED[@]+"${ALL_ALLOWED[@]}"}; do
     [[ -n "$dir" ]] || continue
     macos_path_in_any_block "$dir" "${denied[@]}" || continue
-    printf '(allow file-read* file-write* process-exec\n  (subpath "%s")\n)\n' "$(sbpl_escape "$dir")"
+    emit_path_rule '(allow file-read* file-write* process-exec' "$dir"
     restored+=("$dir")
   done
   emit_macos_redeny_inside "$project_dir" ${restored[@]+"${restored[@]}"}
@@ -3659,39 +4003,27 @@ emit_macos_strict_builtin_blocks() {
 emit_macos_final_guards() {
   local project_dir="$1"
   local fs_mode="$2"
-  local emitted=0 i j dir source under_custom esc_dir esc_project
+  local emitted=0 i dir source
   local -a reallowed=()
 
   for i in "${!ALL_BLOCKED[@]}"; do
     source="${ALL_BLOCKED_SOURCES[$i]}"
     case "$source" in config|project|cli|defense) ;; *) continue ;; esac
     if [[ "$emitted" -eq 0 ]]; then
-      echo ""
-      echo "; Final custom-policy blocks"
+      _sc_profile+=$'\n; Final custom-policy blocks\n'
       emitted=1
     fi
     emit_macos_block_deny "$i"
   done
 
   if [[ "$emitted" -eq 1 && ${ALL_ALLOWED[0]+_} ]]; then
+    macos_all_spellings
     for i in "${!ALL_ALLOWED[@]}"; do
       source="${ALL_ALLOWED_SOURCES[$i]}"
       case "$source" in cli|config) ;; *) continue ;; esac
       dir="${ALL_ALLOWED[$i]}"
-      under_custom=0
-      for j in "${!ALL_BLOCKED[@]}"; do
-        if macos_path_in_block "$dir" "$j" strict; then
-          under_custom=1
-          break
-        fi
-      done
-      [[ "$under_custom" -eq 0 ]] && continue
-      esc_dir="$(sbpl_escape "$dir")"
-      cat <<EOF
-(allow file-read* file-write* process-exec
-  (subpath "${esc_dir}")
-)
-EOF
+      path_is_under spellings "$dir" strict || continue
+      emit_path_rule '(allow file-read* file-write* process-exec' "$dir"
       reallowed+=("$dir")
     done
     # A restored child allow must not reopen any block inside it, built-in
@@ -3700,14 +4032,8 @@ EOF
   fi
 
   if [[ "$fs_mode" == "ro" ]]; then
-    esc_project="$(sbpl_escape "$project_dir")"
-    cat <<EOF
-
-; Read-only project invariant (after every file grant)
-(deny file-write*
-  (subpath "${esc_project}")
-)
-EOF
+    _sc_profile+=$'\n; Read-only project invariant (after every file grant)\n'
+    emit_path_rule '(deny file-write*' "$project_dir"
   fi
 
   # Custom blocks suppress injection before profile generation. Restore only
@@ -3715,23 +4041,26 @@ EOF
   if [[ -n "${SCODE_NO_SANDBOX_JS:-}" && -f "$SCODE_NO_SANDBOX_JS" ]]; then
     local preload real_preload ancestor link_preload
     local -a preload_paths=("$SCODE_NO_SANDBOX_JS")
-    real_preload="$(_realpath "$SCODE_NO_SANDBOX_JS")"
+    realpath_var "$SCODE_NO_SANDBOX_JS" || _sc_realpath=""
+    real_preload="$_sc_realpath"
     [[ "$real_preload" != "$SCODE_NO_SANDBOX_JS" ]] && preload_paths+=("$real_preload")
     # Seatbelt also checks readlink at the canonical parent (/private/tmp
     # on macOS), before Node reaches the target of a space-free alias.
-    link_preload="$(expand_output_path "$SCODE_NO_SANDBOX_JS")"
+    expand_output_path "$SCODE_NO_SANDBOX_JS"
+    link_preload="$_sc_output_path"
     if [[ "$link_preload" != "$real_preload" && "$link_preload" != "$SCODE_NO_SANDBOX_JS" ]]; then
       preload_paths+=("$link_preload")
     fi
     for preload in "${preload_paths[@]}"; do
-      printf '\n; scode Node.js preload (read-only)\n(allow file-read*\n  (literal "%s")\n)\n' \
-        "$(sbpl_escape "$preload")"
+      sbpl_escape "$preload" || true
+      _sc_profile+=$'\n; scode Node.js preload (read-only)\n(allow file-read*\n  (literal "'"${_sc_sbpl}"$'")\n)\n'
       # Node canonicalizes the require path. Permit stat of its ancestors,
       # without permitting directory listings or reads of sibling files.
-      ancestor="$(dirname "$preload")"
-      while [[ "$ancestor" != / ]]; do
-        printf '(allow file-read-metadata (literal "%s"))\n' "$(sbpl_escape "$ancestor")"
-        ancestor="$(dirname "$ancestor")"
+      ancestor="${preload%/*}"
+      while [[ -n "$ancestor" ]]; do
+        sbpl_escape "$ancestor" || true
+        _sc_profile+="(allow file-read-metadata (literal \"${_sc_sbpl}\"))"$'\n'
+        ancestor="${ancestor%/*}"
       done
     done
   fi
@@ -3753,8 +4082,7 @@ generate_profile() {
     blocked=("$@")
   fi
 
-  cat <<EOF
-(version 1)
+  _sc_profile+="(version 1)
 
 ; Allow everything by default, then deny specific things
 (allow default)
@@ -3766,47 +4094,41 @@ generate_profile() {
 (deny hid-control)
 
 ; Network
-EOF
+"
 
   if [[ "$net_mode" != "on" ]]; then
-    cat <<EOF
-; Network disabled
+    _sc_profile+="; Network disabled
 (deny network*)
-EOF
+"
     if [[ -n "$_scode_net_proxy_port" ]]; then
-      cat <<EOF
-; --net-proxy-port: one loopback port stays reachable
-(allow network-outbound (remote tcp "localhost:${_scode_net_proxy_port}"))
-EOF
+      _sc_profile+="; --net-proxy-port: one loopback port stays reachable
+(allow network-outbound (remote tcp \"localhost:${_scode_net_proxy_port}\"))
+"
     fi
   fi
 
   # Privilege escalation prevention
-  cat <<'EOF'
-
+  _sc_profile+='
 ; Privilege escalation prevention
 (deny process-exec (regex #"(/|^)(sudo|su|login|doas|pkexec)$"))
-EOF
+'
 
   # Read-only project
   if [[ "$fs_mode" == "ro" ]]; then
-    local esc_project
-    esc_project="$(sbpl_escape "$project_dir")"
-    cat <<EOF
-
+    sbpl_escape "$project_dir" || true
+    _sc_profile+="
 ; Project directory is read-only
 (deny file-write*
-  (subpath "${esc_project}")
+  (subpath \"${_sc_sbpl}\")
 )
-EOF
+"
   fi
 
   # Blocked directories, each over every spelling of its path
   local i
   local -a grants=()
   if [[ ${#blocked[@]} -gt 0 ]]; then
-    echo ""
-    echo "; Blocked directories"
+    _sc_profile+=$'\n; Blocked directories\n'
     for i in "${!blocked[@]}"; do
       [[ -n "${blocked[$i]}" ]] && emit_macos_block_deny "$i"
     done
@@ -3826,24 +4148,21 @@ EOF
       fi
     done
     if [[ "$under_block" -eq 1 ]]; then
-      local esc_project
-      esc_project="$(sbpl_escape "$project_dir")"
+      sbpl_escape "$project_dir" || true
       if [[ "$fs_mode" == "ro" ]]; then
-        cat <<EOF
-
+        _sc_profile+="
 ; Project directory (override blocked parent, read-only)
 (allow file-read* process-exec
-  (subpath "${esc_project}")
+  (subpath \"${_sc_sbpl}\")
 )
-EOF
+"
       else
-        cat <<EOF
-
+        _sc_profile+="
 ; Project directory (override blocked parent)
 (allow file-read* file-write* process-exec
-  (subpath "${esc_project}")
+  (subpath \"${_sc_sbpl}\")
 )
-EOF
+"
       fi
       # Re-deny blocks inside the project (later rules win), including a
       # block whose link resolves into the project.
@@ -3857,30 +4176,21 @@ EOF
   # (otherwise it's already allowed by the default-allow policy).
   if [[ ${ALL_ALLOWED[0]+_} && ${blocked[0]+_} ]]; then
     local emitted_header=0
+    macos_all_spellings
     grants=()
     for dir in "${ALL_ALLOWED[@]}"; do
       [[ -z "$dir" ]] && continue
       # Check if this allowed path falls under any spelling of a blocked dir
-      local under_block=0
-      for i in "${!blocked[@]}"; do
-        if macos_path_in_block "$dir" "$i" strict; then
-          under_block=1
-          break
-        fi
-      done
-      if [[ "$under_block" -eq 1 ]]; then
+      if path_is_under spellings "$dir" strict; then
         if [[ "$emitted_header" -eq 0 ]]; then
-          echo ""
-          echo "; Explicitly allowed directories (override blocked parents)"
+          _sc_profile+=$'\n; Explicitly allowed directories (override blocked parents)\n'
           emitted_header=1
         fi
-        local esc_dir
-        esc_dir="$(sbpl_escape "$dir")"
-        cat <<EOF
-(allow file-read* file-write* process-exec
-  (subpath "${esc_dir}")
+        sbpl_escape "$dir" || true
+        _sc_profile+="(allow file-read* file-write* process-exec
+  (subpath \"${_sc_sbpl}\")
 )
-EOF
+"
         grants+=("$dir")
       fi
     done
@@ -3913,7 +4223,8 @@ emit_strict_ancestor_metadata() {
   # it on startup (it is an ancestor of their state paths), so stat must
   # reach it even when nothing is granted under it this run.
   if [[ -n "${HOME:-}" && "$HOME" == /* ]]; then
-    ancestors+=("$(normalize_match_path "$HOME")")
+    normalize_match_path_var "$HOME"
+    ancestors+=("$NORMALIZED_MATCH_PATH")
   fi
 
   seeds=("$project_dir")
@@ -3924,23 +4235,25 @@ emit_strict_ancestor_metadata() {
   [[ -n "${HOME:-}" ]] && seeds+=("${HOME}")
 
   for path in "${seeds[@]}"; do
-    path="$(normalize_match_path "$path")"
-    [[ "$path" == /* ]] || continue
-    dir="$(dirname "$path")"
-    while [[ "$dir" != "/" ]]; do
+    normalize_match_path_var "$path"
+    [[ "$NORMALIZED_MATCH_PATH" == /* ]] || continue
+    dir="${NORMALIZED_MATCH_PATH%/*}"
+    while [[ -n "$dir" ]]; do
       dup=0
       for prior in "${ancestors[@]}"; do
         [[ "$prior" == "$dir" ]] && { dup=1; break; }
       done
-      [[ "$dup" -eq 0 ]] && ancestors+=("$dir")
-      dir="$(dirname "$dir")"
+      # A listed directory was listed with everything above it, except HOME.
+      [[ "$dup" -eq 0 || "$dir" == "${ancestors[1]:-}" ]] || break
+      [[ "$dup" -eq 1 ]] || ancestors+=("$dir")
+      dir="${dir%/*}"
     done
   done
 
-  echo ""
-  echo "; Ancestor directories of granted paths (metadata only, never contents)"
+  _sc_profile+=$'\n; Ancestor directories of granted paths (metadata only, never contents)\n'
   for dir in "${ancestors[@]}"; do
-    printf '(allow file-read-metadata (literal "%s"))\n' "$(sbpl_escape "$dir")"
+    sbpl_escape "$dir" || true
+    _sc_profile+="(allow file-read-metadata (literal \"${_sc_sbpl}\"))"$'\n'
   done
 }
 # SCODE_COVERAGE_EXCLUDE_END
@@ -4077,12 +4390,13 @@ emit_strict_tty_rule() {
     esac
     [[ "$flag" -eq 1 ]] || continue
     if [[ "$printed" -eq 0 ]]; then
-      printf '(allow %s\n' "$operation"
+      _sc_profile+="(allow ${operation}"$'\n'
       printed=1
     fi
-    printf '  (literal "%s")\n' "$(sbpl_escape "${STRICT_TTY_DEVICES[$i]}")"
+    sbpl_escape "${STRICT_TTY_DEVICES[$i]}" || true
+    _sc_profile+="  (literal \"${_sc_sbpl}\")"$'\n'
   done
-  if [[ "$printed" -eq 1 ]]; then echo ")"; fi
+  if [[ "$printed" -eq 1 ]]; then _sc_profile+=$')\n'; fi
   return 0
 }
 
@@ -4097,30 +4411,28 @@ generate_strict_profile() {
     blocked=("$@")
   fi
 
-  cat <<EOF
-(version 1)
+  _sc_profile+="(version 1)
 
 ; Strict mode: deny by default, allow only essentials
 (deny default)
 ; Baseline runtime allowances needed for stable process startup on modern macOS.
-(import "system.sb")
+(import \"system.sb\")
 
 ; System essentials (read-only)
 (allow file-read*
-EOF
+"
   local sysdir
   for sysdir in "${DARWIN_STRICT_SYSTEM_PATHS[@]}"; do
-    printf '  (subpath "%s")\n' "$sysdir"
+    _sc_profile+="  (subpath \"${sysdir}\")"$'\n'
   done
-  cat <<EOF
-)
+  _sc_profile+=")
 
 ; Allow process execution
 (allow process-exec)
 (allow process-fork)
 
 ; Privilege escalation prevention
-(deny process-exec (regex #"(/|^)(sudo|su|login|doas|pkexec)$"))
+(deny process-exec (regex #\"(/|^)(sudo|su|login|doas|pkexec)$\"))
 
 ; Runtime compatibility services. system.sb and the blanket Mach lookup remain
 ; a documented limitation of Apple's deprecated sandbox-exec interface.
@@ -4130,40 +4442,35 @@ EOF
 ; Shared temp storage is denied; a private per-invocation directory is allowed
 ; below after this parent rule.
 (deny file-read* file-write*
-  (subpath "/tmp")
-  (subpath "/private/tmp")
+  (subpath \"/tmp\")
+  (subpath \"/private/tmp\")
 )
-EOF
+"
 
   if [[ -n "${SAFE_DARWIN_TMPDIR:-}" ]]; then
-    local esc_tmpdir
-    esc_tmpdir="$(sbpl_escape "$SAFE_DARWIN_TMPDIR")"
-    cat <<EOF
-(allow file-read* file-write*
-  (subpath "${esc_tmpdir}")
+    sbpl_escape "$SAFE_DARWIN_TMPDIR" || true
+    _sc_profile+="(allow file-read* file-write*
+  (subpath \"${_sc_sbpl}\")
 )
-EOF
+"
   fi
 
   # Project directory
-  local esc_project
-  esc_project="$(sbpl_escape "$project_dir")"
+  sbpl_escape "$project_dir" || true
   if [[ "$fs_mode" == "ro" ]]; then
-    cat <<EOF
-
+    _sc_profile+="
 ; Project directory (read-only)
 (allow file-read*
-  (subpath "${esc_project}")
+  (subpath \"${_sc_sbpl}\")
 )
-EOF
+"
   else
-    cat <<EOF
-
+    _sc_profile+="
 ; Project directory (read-write)
 (allow file-read* file-write*
-  (subpath "${esc_project}")
+  (subpath \"${_sc_sbpl}\")
 )
-EOF
+"
   fi
 
   # The launch's own terminal. Deny-default refuses every terminal control
@@ -4178,30 +4485,26 @@ EOF
   # checked (27.2): deny-default already refuses it, and every strict
   # profile, with or without a terminal, denies it again by name.
   if [[ ${STRICT_TTY_DEVICES[0]+_} ]]; then
-    echo ""
-    echo "; The launch's own terminal (control requests; access as held)"
+    _sc_profile+=$'\n; The launch\'s own terminal (control requests; access as held)\n'
     emit_strict_tty_rule file-ioctl all
     emit_strict_tty_rule 'file-read*' read
     emit_strict_tty_rule file-write-data write
   else
-    echo ""
+    _sc_profile+=$'\n'
   fi
-  echo "; No input injection"
-  echo "(deny hid-control)"
+  _sc_profile+=$'; No input injection\n(deny hid-control)\n'
 
   # Network
   if [[ "$net_mode" == "on" ]]; then
-    cat <<EOF
-
+    _sc_profile+="
 ; Network access
 (allow network*)
-EOF
+"
   elif [[ -n "$_scode_net_proxy_port" ]]; then
-    cat <<EOF
-
+    _sc_profile+="
 ; --net-proxy-port: one loopback port stays reachable
-(allow network-outbound (remote tcp "localhost:${_scode_net_proxy_port}"))
-EOF
+(allow network-outbound (remote tcp \"localhost:${_scode_net_proxy_port}\"))
+"
   fi
 
   # Blocked directories — emitted BEFORE allows so that later allow rules
@@ -4216,8 +4519,7 @@ EOF
       source="${ALL_BLOCKED_SOURCES[$i]:-default}"
       case "$source" in config|project|cli|defense) ;; *) continue ;; esac
       if [[ "$emitted_header" -eq 0 ]]; then
-        echo ""
-        echo "; Blocked directories"
+        _sc_profile+=$'\n; Blocked directories\n'
         emitted_header=1
       fi
       emit_macos_block_deny "$i"
@@ -4226,17 +4528,14 @@ EOF
 
   # Allowed directories (explicit overrides — emitted after blocked so they win)
   if [[ ${ALL_ALLOWED[0]+_} ]]; then
-    echo ""
-    echo "; Explicitly allowed directories"
+    _sc_profile+=$'\n; Explicitly allowed directories\n'
     for dir in "${ALL_ALLOWED[@]}"; do
       if [[ -n "$dir" ]]; then
-        local esc_dir
-        esc_dir="$(sbpl_escape "$dir")"
-        cat <<EOF
-(allow file-read* file-write* process-exec
-  (subpath "${esc_dir}")
+        sbpl_escape "$dir" || true
+        _sc_profile+="(allow file-read* file-write* process-exec
+  (subpath \"${_sc_sbpl}\")
 )
-EOF
+"
       fi
     done
   fi
@@ -4250,17 +4549,14 @@ EOF
   # Read-only here does not prevent that exchange, it only discards the result.
   # The grant stays confined to the harness's own state directory.
   if [[ ${HARNESS_STRICT_RO[0]+_} ]]; then
-    echo ""
-    echo "; Harness auto-allowed state directories (read-write)"
+    _sc_profile+=$'\n; Harness auto-allowed state directories (read-write)\n'
     for dir in "${HARNESS_STRICT_RO[@]}"; do
       if [[ -n "$dir" ]]; then
-        local esc_dir
-        esc_dir="$(sbpl_escape "$dir")"
-        cat <<EOF
-(allow file-read* file-write*
-  (subpath "${esc_dir}")
+        sbpl_escape "$dir" || true
+        _sc_profile+="(allow file-read* file-write*
+  (subpath \"${_sc_sbpl}\")
 )
-EOF
+"
       fi
     done
   fi
@@ -4292,6 +4588,7 @@ EOF
 # component is returned as is without forking, since the profile builders
 # call this for every default block.
 BWRAP_MOUNT_PATH=""
+_sc_unmountable=$'\n'
 bwrap_mount_path() {
   local path="$1" prefix="" rest
   BWRAP_MOUNT_PATH=""
@@ -4312,11 +4609,31 @@ bwrap_mount_path() {
       fi
       ;;
   esac
-  BWRAP_MOUNT_PATH="$(_realpath "$path" 2>/dev/null)" || return 1
+  # A link cycle takes many reads to recognize: remember the failure.
+  case "$_sc_unmountable" in *$'\n'"$path"$'\n'*) return 1 ;; esac
+  if ! realpath_var "$path" 2>/dev/null; then
+    _sc_unmountable+="${path}"$'\n'
+    return 1
+  fi
+  BWRAP_MOUNT_PATH="$_sc_realpath"
   [[ -n "$BWRAP_MOUNT_PATH" ]]
 }
 
-# Append one fail-closed bubblewrap mask at the canonical path. Directories
+# block_mount_path INDEX: bwrap_mount_path of that block, found once. The
+# policy passes below visit every pair of a block and a grant. The list of
+# blocks must not change between calls; block_mounts_reset follows a change.
+_sc_block_mounts=()
+block_mounts_reset() { _sc_block_mounts=(); }
+block_mount_path() {
+  if [[ -z "${_sc_block_mounts[$1]+_}" ]]; then
+    bwrap_mount_path "${ALL_BLOCKED[$1]}" || BWRAP_MOUNT_PATH=""
+    _sc_block_mounts[$1]="$BWRAP_MOUNT_PATH"
+  fi
+  BWRAP_MOUNT_PATH="${_sc_block_mounts[$1]}"
+  [[ -n "$BWRAP_MOUNT_PATH" ]]
+}
+
+# Append one fail-closed bubblewrap mask at a canonical path. Directories
 # use an empty tmpfs; existing non-directories (regular files, sockets, FIFOs,
 # devices) use an inert file bind so sandbox startup does not fail on the node
 # type. A missing path gets an empty tmpfs on its topmost missing ancestor, so
@@ -4324,19 +4641,19 @@ bwrap_mount_path() {
 # sandbox. For a plain missing path whose parent exists (the only kind the
 # enforceability check lets through) that is the path itself; a dangling link
 # into a removed tree (~/.npmrc -> ~/gone/npmrc) masks ~/gone.
-append_bwrap_block() {
-  local path
-  bwrap_mount_path "$1" || return 0
-  path="$BWRAP_MOUNT_PATH"
+append_bwrap_mask() {
+  local path="$1"
   if [[ -d "$path" ]]; then
     BWRAP_ARGS+=(--tmpfs "$path")
   elif [[ -e "$path" ]]; then
     BWRAP_ARGS+=(--ro-bind /dev/null "$path")
   else
-    while [[ "$path" != "/" && ! -e "$(dirname "$path")" ]]; do
-      path="$(dirname "$path")"
+    parent_path_var "$path"
+    while [[ "$path" != "/" && ! -e "$_sc_parent_path" ]]; do
+      path="$_sc_parent_path"
+      parent_path_var "$path"
     done
-    [[ "$path" != "/" && -d "$(dirname "$path")" ]] && BWRAP_ARGS+=(--tmpfs "$path")
+    [[ "$path" != "/" && -d "$_sc_parent_path" ]] && BWRAP_ARGS+=(--tmpfs "$path")
   fi
   return 0
 }
@@ -4412,10 +4729,12 @@ strict_block_in_bound_tree() {
   if [[ "$builtin" -eq 1 && "$project_dir" == "$path" ]]; then
     return 1
   fi
-  for tree in "$project_dir" ${ALL_ALLOWED[@]+"${ALL_ALLOWED[@]}"} \
-      ${ALL_ALLOWED_RO[@]+"${ALL_ALLOWED_RO[@]}"} \
-      ${HARNESS_STRICT_RO[@]+"${HARNESS_STRICT_RO[@]}"}; do
-    [[ -n "$tree" ]] || continue
+  if [[ "$builtin" -eq 1 ]]; then
+    path_is_under bound "$path" strict && return 0
+  else
+    path_is_under bound "$path" && return 0
+  fi
+  for tree in ${HARNESS_STRICT_RO[@]+"${HARNESS_STRICT_RO[@]}"}; do
     if [[ "$builtin" -eq 1 ]]; then
       is_descendant_path "$path" "$tree" && return 0
     else
@@ -4451,11 +4770,11 @@ append_bwrap_final_policy() {
   if [[ "$strict_mode" -eq 1 ]]; then
     for i in "${!ALL_BLOCKED[@]}"; do
       case "${ALL_BLOCKED_SOURCES[$i]}" in config|project|cli|defense) continue ;; esac
-      bwrap_mount_path "${ALL_BLOCKED[$i]}" || continue
+      block_mount_path "$i" || continue
       path="$BWRAP_MOUNT_PATH"
       is_descendant_path "$project_dir" "$path" || continue
       strict_block_in_bound_tree "$path" "$project_dir" 1 || continue
-      append_bwrap_block "$path"
+      append_bwrap_mask "$path"
       masked+=("$path")
       restore_project=1
     done
@@ -4466,7 +4785,7 @@ append_bwrap_final_policy() {
     for path in ${ALL_ALLOWED[@]+"${ALL_ALLOWED[@]}"}; do
       is_same_or_descendant_path "$project_dir" "$path" || continue
       for bdir in "${masked[@]}"; do
-        if is_descendant_path "$path" "$bdir"; then
+        if [[ "$path" == "${bdir%/}/"* && "$path" != "$bdir" ]]; then
           append_bwrap_allow "$path" "$project_dir" "$fs_mode"
           break
         fi
@@ -4489,7 +4808,7 @@ append_bwrap_final_policy() {
       # mask only inside a bound tree: the project, an explicit allow, or
       # detected harness state. A link resolves inside a bound tree even
       # when its name does not.
-      bwrap_mount_path "$path" || continue
+      block_mount_path "$i" || continue
       path="$BWRAP_MOUNT_PATH"
       # Built-in parents were masked before the project restoration above.
       if [[ "$builtin" -eq 1 ]] && is_same_or_descendant_path "$project_dir" "$path"; then
@@ -4500,19 +4819,20 @@ append_bwrap_final_policy() {
       # Default mode already masked built-ins, except that the read-only
       # project bind above can expose those inside the project again.
       [[ "$fs_mode" == "ro" ]] || continue
-      bwrap_mount_path "$path" || continue
+      block_mount_path "$i" || continue
       is_descendant_path "$BWRAP_MOUNT_PATH" "$project_dir" || continue
     fi
     # A missing target inside a read-only project is already inaccessible
     # and cannot be created. bwrap cannot create its mask's mount point on
     # that read-only bind either. Compare the target, including dangling links.
-    if [[ "$fs_mode" == "ro" ]] && bwrap_mount_path "$path" && \
+    if [[ "$fs_mode" == "ro" ]] && block_mount_path "$i" && \
        [[ ! -e "$BWRAP_MOUNT_PATH" ]] && \
        is_descendant_path "$BWRAP_MOUNT_PATH" "$project_dir"; then
       continue
     fi
-    append_bwrap_block "$path"
-    bwrap_mount_path "$path" && masked+=("$BWRAP_MOUNT_PATH")
+    block_mount_path "$i" || continue
+    append_bwrap_mask "$BWRAP_MOUNT_PATH"
+    masked+=("$BWRAP_MOUNT_PATH")
   done
 
   # The block lands on the canonical path; an allowed child of that target
@@ -4521,9 +4841,8 @@ append_bwrap_final_policy() {
   # its built-in masks precede the project bind.
   if [[ "$strict_mode" -eq 0 ]]; then
     masked=()
-    for bdir in ${ALL_BLOCKED[@]+"${ALL_BLOCKED[@]}"}; do
-      [[ -z "$bdir" ]] && continue
-      bwrap_mount_path "$bdir" && masked+=("$BWRAP_MOUNT_PATH")
+    for i in "${!ALL_BLOCKED[@]}"; do
+      block_mount_path "$i" && masked+=("$BWRAP_MOUNT_PATH")
     done
   fi
   if [[ ${masked[0]+_} ]]; then
@@ -4535,7 +4854,7 @@ append_bwrap_final_policy() {
       # hide both the read-only project bind and its descendant masks.
       is_same_or_descendant_path "$project_dir" "$path" && continue
       for bdir in "${masked[@]}"; do
-        if is_descendant_path "$path" "$bdir"; then
+        if [[ "$path" == "${bdir%/}/"* && "$path" != "$bdir" ]]; then
           append_bwrap_allow "$path" "$project_dir" "$fs_mode"
           break
         fi
@@ -4547,7 +4866,8 @@ append_bwrap_final_policy() {
   # after all built-in masks and grants, including the final read-only project.
   if [[ -n "${SCODE_NO_SANDBOX_JS:-}" && -f "$SCODE_NO_SANDBOX_JS" ]]; then
     local real_preload
-    real_preload="$(_realpath "$SCODE_NO_SANDBOX_JS")"
+    realpath_var "$SCODE_NO_SANDBOX_JS" || _sc_realpath=""
+    real_preload="$_sc_realpath"
     if [[ "$real_preload" != "$SCODE_NO_SANDBOX_JS" ]]; then
       append_bwrap_read_exception "$real_preload"
     fi
@@ -4563,9 +4883,17 @@ append_bwrap_readonly_policy() {
   local -a grants=()
   [[ ${ALL_ALLOWED_RO[0]+_} ]] || return 0
   grants=("${ALL_ALLOWED_RO[@]}")
+  # Every directory above a block that exists: only a grant among them needs
+  # the pass over the blocks below.
+  local -a masks=()
+  for i in "${!ALL_BLOCKED[@]}"; do
+    block_mount_path "$i" && [[ -e "$BWRAP_MOUNT_PATH" ]] && masks+=("$BWRAP_MOUNT_PATH")
+  done
+  paths_to_set ${masks[@]+"${masks[@]}"}
+  local above="$_sc_above"
   for i in "${!ALL_BLOCKED[@]}"; do
     case "${ALL_BLOCKED_SOURCES[$i]}" in config|project|cli|defense) ;; *) continue ;; esac
-    bwrap_mount_path "${ALL_BLOCKED[$i]}" || continue
+    block_mount_path "$i" || continue
     if _path_same_or_under "$project_dir" "$BWRAP_MOUNT_PATH"; then
       project_blocked=1
       break
@@ -4582,20 +4910,23 @@ append_bwrap_readonly_policy() {
       fi
     done
   done
-  while IFS= read -r path; do
+  if [[ ${#grants[@]} -gt 1 ]]; then
+    split_lines "$(printf '%s\n' "${grants[@]}" | LC_ALL=C sort -u)"
+    grants=("${_sc_lines[@]}")
+  fi
+  for path in "${grants[@]}"; do
     [[ -e "$path" ]] || continue
     BWRAP_ARGS+=(--ro-bind "$path" "$path")
+    [[ "$above" == *$'\n'"$path"$'\n'* ]] || continue
     for i in "${!ALL_BLOCKED[@]}"; do
-      bwrap_mount_path "${ALL_BLOCKED[$i]}" || continue
-      bdir="$BWRAP_MOUNT_PATH"
-      [[ -e "$bdir" ]] || continue
-      _path_strictly_under "$bdir" "$path" || continue
+      bdir="${_sc_block_mounts[$i]-}"
+      [[ "$bdir" == "${path%/}/"* && "$bdir" != "$path" && -e "$bdir" ]] || continue
       case "${ALL_BLOCKED_SOURCES[$i]}" in
         default|platform) [[ "$bdir" == "$project_dir" ]] && continue ;;
       esac
-      append_bwrap_block "$bdir"
+      append_bwrap_mask "$bdir"
     done
-  done < <(printf '%s\n' "${grants[@]}" | LC_ALL=C sort -u)
+  done
 }
 
 # Build bwrap args for Linux (default mode: allow home, block specific dirs).
@@ -4604,11 +4935,7 @@ build_bwrap_args() {
   local project_dir="$1"
   local fs_mode="$2"
   local net_mode="$3"
-  shift 3
-  local -a blocked=()
-  if [[ $# -gt 0 ]]; then
-    blocked=("$@")
-  fi
+  local i
 
   BWRAP_ARGS=()
 
@@ -4628,12 +4955,14 @@ build_bwrap_args() {
   # Temp dirs
   BWRAP_ARGS+=(--tmpfs /tmp)
   if [[ "$net_mode" == "on" && -n "${XDG_RUNTIME_DIR:-}" ]]; then
-    local runtime_dir runtime_owner runtime_mode
-    runtime_dir="$(_realpath "$XDG_RUNTIME_DIR")"
-    runtime_owner="$(stat -c '%u' "$runtime_dir" 2>/dev/null || stat -f '%u' "$runtime_dir" 2>/dev/null || true)"
-    runtime_mode="$(stat -c '%a' "$runtime_dir" 2>/dev/null || stat -f '%Lp' "$runtime_dir" 2>/dev/null || true)"
-    if [[ "$runtime_dir" == "/run/user/${UID}" && -d "$runtime_dir" && \
-          "$runtime_owner" == "$UID" && "$runtime_mode" == "700" ]]; then
+    local runtime_dir
+    # Relative names resolve against the invoking directory, as before.
+    runtime_dir="$XDG_RUNTIME_DIR"
+    [[ "$runtime_dir" == /* ]] || runtime_dir="${PWD}/${runtime_dir}"
+    realpath_var "$runtime_dir" || _sc_realpath=""
+    runtime_dir="$_sc_realpath"
+    if [[ "$runtime_dir" == "/run/user/${UID}" && -d "$runtime_dir" ]] && \
+        [[ "$(stat_fields '%u %a' '%u %Lp' "$runtime_dir")" == "$UID 700" ]]; then
       BWRAP_ARGS+=(--bind "$runtime_dir" "$runtime_dir")
     else
       warning "ignoring unsafe XDG_RUNTIME_DIR (expected /run/user/${UID}, user-owned and mode 0700)"
@@ -4650,9 +4979,9 @@ build_bwrap_args() {
   # bwrap applies mounts in order; later mounts override earlier ones.
   # Directories get tmpfs overlay; files get /dev/null bind.
   # Non-existent paths get tmpfs pre-block (prevents creation inside sandbox).
-  for dir in "${blocked[@]}"; do
-    [[ -z "$dir" ]] && continue
-    append_bwrap_block "$dir"
+  for i in "${!ALL_BLOCKED[@]}"; do
+    block_mount_path "$i" || continue
+    append_bwrap_mask "$BWRAP_MOUNT_PATH"
   done
 
   # Project directory (override in case it falls under a blocked path).
@@ -4668,15 +4997,12 @@ build_bwrap_args() {
   # Re-block subdirectories/files within the project (overlays after project
   # bind). Compare the canonical path: a block outside the project can be a
   # link into it, and the project bind would otherwise reopen its target.
-  local bpath
-  for bdir in "${blocked[@]}"; do
-    [[ -z "$bdir" ]] && continue
-    bwrap_mount_path "$bdir" || continue
-    bpath="$BWRAP_MOUNT_PATH"
+  for i in "${!ALL_BLOCKED[@]}"; do
+    block_mount_path "$i" || continue
     # Only the mask target matters. A link name inside the project may
     # resolve to the project itself or its parent, which remains exempt.
-    if is_descendant_path "$bpath" "$project_dir"; then
-      append_bwrap_block "$bdir"
+    if is_descendant_path "$BWRAP_MOUNT_PATH" "$project_dir"; then
+      append_bwrap_mask "$BWRAP_MOUNT_PATH"
     fi
   done
 
@@ -4703,11 +5029,6 @@ build_strict_bwrap_args() {
   local project_dir="$1"
   local fs_mode="$2"
   local net_mode="$3"
-  shift 3
-  local -a blocked=()
-  if [[ $# -gt 0 ]]; then
-    blocked=("$@")
-  fi
 
   BWRAP_ARGS=()
 
@@ -4791,15 +5112,24 @@ SCODE_NO_SANDBOX_TMPDIR=""
 SAFE_DARWIN_TMPDIR=""
 SCODE_TEARDOWN_DIR=""
 SCODE_TEARDOWN_READY=0
+unset SCODE_TEARDOWN_HELPER SCODE_TEARDOWN_PROOF
+SCODE_TEARDOWN_HELPER=""
+SCODE_TEARDOWN_PROOF=""
 
 # Run outside Seatbelt, before removing its protected marker files. The helper
 # refuses unverified identities and uses PID generations for every signal.
 # shellcheck disable=SC2329,SC2317 # Called through the EXIT trap. (SC2317 under shellcheck 0.9)
 teardown_strict_descendants() {
+  local mode=cleanup
   if [[ "$SCODE_TEARDOWN_READY" -eq 1 ]]; then
+    # The proof ran beside the command. Without one the sweep proves it now:
+    # what the command left running can slow that down, so it is second best.
+    if [[ -n "$SCODE_TEARDOWN_PROOF" ]] && wait "$SCODE_TEARDOWN_PROOF" 2>/dev/null; then mode=proved; fi
+    SCODE_TEARDOWN_PROOF=""
     # A follow-up group signal must not kill the sweep mid-cleanup: ignored
     # dispositions survive exec, and Python keeps an inherited SIGINT ignore.
-    (trap '' INT TERM HUP QUIT; exec /usr/bin/python3 -I "$SCODE_TEARDOWN_DIR/helper.py" cleanup "$SCODE_TEARDOWN_DIR") || true
+    # Without DEVELOPER_DIR: the macOS shim would run code from that directory.
+    (trap '' INT TERM HUP QUIT; unset DEVELOPER_DIR; exec /usr/bin/python3 -I -c "$SCODE_TEARDOWN_HELPER" "$mode" "$SCODE_TEARDOWN_DIR") || true
     SCODE_TEARDOWN_READY=0
   fi
 }
@@ -4808,7 +5138,7 @@ teardown_strict_descendants() {
 cleanup_strict_identity() {
   teardown_strict_descendants
   if [[ -n "$SCODE_TEARDOWN_DIR" ]]; then
-    rm -f "$SCODE_TEARDOWN_DIR/deny" "$SCODE_TEARDOWN_DIR/allow" "$SCODE_TEARDOWN_DIR/helper.py" 2>/dev/null || true
+    rm -f "$SCODE_TEARDOWN_DIR/deny" "$SCODE_TEARDOWN_DIR/allow" 2>/dev/null || true
     rmdir "$SCODE_TEARDOWN_DIR" 2>/dev/null || true
   fi
 }
@@ -4828,8 +5158,8 @@ SCODE_DARWIN_TMPDIR=""
 # _SCODE_PLATFORM is deliberately absent -- it is a supported caller
 # override.
 unset _SCODE_ACCOUNT_FILE _SCODE_ACCOUNT_ID _SCODE_ACCOUNT_ARMED \
-  _SCODE_ACCOUNT_PARENTS _SCODE_ACCOUNT_SINK _SCODE_START_TS \
-  _SCODE_PENDING_INT_FILE _SCODE_TRAP_BUSY _SCODE_TRAP_BUSY_DIR \
+  _SCODE_ACCOUNT_SINK _SCODE_START_SECONDS \
+  _SCODE_PENDING_INT_FILE _SCODE_TRAP_BUSY _SCODE_RUN_DIR \
   _SCODE_SANDBOX_LAUNCH_ATTEMPTED _SCODE_LOG_TMP_DIR
 # Note this is not an integrity boundary: a sink placed inside the
 # sandbox's writable area can still be written by the command, so put it
@@ -4839,61 +5169,38 @@ case "${SCODE_ACCOUNT_FILE:-}" in
   /*) _SCODE_ACCOUNT_FILE="${SCODE_ACCOUNT_FILE}" ;;
   *) _SCODE_ACCOUNT_FILE="${PWD}/${SCODE_ACCOUNT_FILE}" ;;
 esac
-# The directories on the sink's path are fingerprinted, not just the
+# The directories on the sink's path are identified, not just the
 # final file: the command can replace a parent (a project logs/ directory)
 # with a symlink aimed outside the sandbox, and appending through it would
 # write outside with full privileges. stat is taken of every ancestor at
 # arm time and compared at write time, so a swap mid-run changes the
 # identity the append would traverse and the record is dropped instead.
 # The stat follows links (-L): an ancestor that already is a symlink is
-# fingerprinted by the directory the traversal reaches, never by the
+# identified by the directory the traversal reaches, never by the
 # link's own inode, so swapping the link's target mid-run changes the
-# fingerprint the same way a swapped directory does. Stable system links
+# identity the same way a swapped directory does. Stable system links
 # (macOS /tmp -> private/tmp) still keep the same identity and are fine
 # -- the check answers "did anything on the resolved path change", not
 # "is any component a link". Not race-free -- a swap between the last
 # stat and the append's open stays a microsecond window -- but the
-# swap-at-leisure hole is closed. The final component is not visited: a
-# not-yet-existing sink must not disable accounting.
-# shellcheck disable=SC2329  # called from the arm-time check and the EXIT trap
-_scode_sink_parents_fingerprint() {
-  local _rest _cur="" _comp _st _out=""
-  _rest="${1%/*}"
-  _rest="${_rest#/}"
-  while [[ -n "$_rest" ]]; do
-    _comp="${_rest%%/*}"
-    _cur="${_cur}/${_comp}"
-    # -L follows links (see the block comment above): the identity is
-    # the directory the traversal reaches, not a symlink's own inode.
-    # SCODE_STAT_FLAVOR is the repo-wide dispatch: GNU stat -f prints
-    # filesystem status and exits 0, so a `stat -f ... || stat -c ...`
-    # chain never reaches the fallback on Linux (see the flavor probe at
-    # the top of this file). || true keeps an unreadable entry on the
-    # designed path below instead of tripping errexit, matching the
-    # other fallible captures in this script. An "x" slot can never
-    # match an armed fingerprint.
-    if [[ "${SCODE_STAT_FLAVOR}" == "gnu" ]]; then
-      _st="$(stat -L -c '%d:%i' "${_cur}" 2>/dev/null || true)"
-    else
-      _st="$(stat -L -f '%d:%i' "${_cur}" 2>/dev/null || true)"
-    fi
-    [[ -n "$_st" ]] || _st="x"
-    _out="${_out}:${_st}"
-    _rest="${_rest#"${_comp}"}"
-    _rest="${_rest#/}"
+# swap-at-leisure hole is closed.
+#
+# sink_identity FILE: "<device>:<inode>" of every directory on the way to
+# FILE and then of FILE, one per line, from one process. A name that cannot be
+# read shortens the list, which then matches no other.
+sink_identity() {
+  local rest="${1%/*}" cur=""
+  local -a names=()
+  rest="${rest#/}"
+  while [[ -n "$rest" ]]; do
+    cur+="/${rest%%/*}"
+    names+=("$cur")
+    if [[ "$rest" == */* ]]; then rest="${rest#*/}"; else rest=""; fi
+    while [[ "$rest" == /* ]]; do rest="${rest#/}"; done
   done
-  if [[ -z "$_out" ]]; then
-    # A sink directly in / has one ancestor, the root itself.
-    if [[ "${SCODE_STAT_FLAVOR}" == "gnu" ]]; then
-      _st="$(stat -L -c '%d:%i' "/" 2>/dev/null || true)"
-    else
-      _st="$(stat -L -f '%d:%i' "/" 2>/dev/null || true)"
-    fi
-    [[ -n "$_st" ]] || _st="x"
-    printf '%s' "${_st}"
-    return 0
-  fi
-  printf '%s' "${_out#:}"
+  # A sink directly in / has one ancestor, the root itself.
+  [[ ${names[0]+_} ]] || names=("/")
+  stat_fields '%d:%i' '%d:%i' "${names[@]}" "$1"
 }
 # The sink validation and the sink open happen at the arming point below:
 # together, after option parsing, so --help, --version, and audit never
@@ -4912,7 +5219,7 @@ esac
 # Only the public names are unset here: their values were read into the
 # private names above, which were cleared before that.
 unset SCODE_ACCOUNT_FILE SCODE_ACCOUNT_ID
-_SCODE_START_TS="$(date +%s)"
+_SCODE_START_SECONDS="$SECONDS"
 _SCODE_ACCOUNT_ARMED=0
 # Set once an engine launch was attempted, so the accounting record can tell
 # "no launch was ever attempted" (dry-run, engine not found) from "a launch
@@ -5006,42 +5313,29 @@ write_account_record() {
   fi
   # The append must traverse the same directories that existed when
   # accounting was armed; a swapped ancestor (a symlink aimed outside the
-  # sandbox, a deleted directory) changes the fingerprint and the record
+  # sandbox, a deleted directory) changes the identity and the record
   # is dropped.
-  if [[ "$(_scode_sink_parents_fingerprint "$_account_file")" != "${_SCODE_ACCOUNT_PARENTS}" ]]; then
-    printf 'scode: a directory on the accounting sink path changed during the run; record dropped\n' >&2 || true
-    return 0
-  fi
-  # The path must still be the file the arm-time descriptor holds: a
+  # The path must also still be the file the arm-time descriptor holds: a
   # sink unlinked and recreated as another regular file passes the
-  # symlink check and the ancestor fingerprint, and the record must be
+  # symlink check and the ancestor comparison, and the record must be
   # dropped instead of vanishing into the orphaned original.
   local _sink_now
-  if [[ "${SCODE_STAT_FLAVOR}" == "gnu" ]]; then
-    _sink_now="$(stat -L -c '%d:%i' "${_account_file}" 2>/dev/null || true)"
-  else
-    _sink_now="$(stat -L -f '%d:%i' "${_account_file}" 2>/dev/null || true)"
-  fi
-  if [[ "${_sink_now}" != "${_SCODE_ACCOUNT_SINK:-}" ]]; then
-    printf 'scode: the accounting sink was replaced during the run; record dropped\n' >&2 || true
+  _sink_now="$(sink_identity "$_account_file")" || true
+  if [[ "$_sink_now" != "$_SCODE_ACCOUNT_SINK" ]]; then
+    # The last line is the sink, the ones before it are its directories.
+    case "$_sink_now" in
+      "${_SCODE_ACCOUNT_SINK%$'\n'*}"|"${_SCODE_ACCOUNT_SINK%$'\n'*}"$'\n'*)
+        printf 'scode: the accounting sink was replaced during the run; record dropped\n' >&2 || true
+        ;;
+      *) printf 'scode: a directory on the accounting sink path changed during the run; record dropped\n' >&2 || true ;;
+    esac
     return 0
   fi
-  local _now _end_ts _start_ts _dur _bytes _reason _path_json _id_json _du_out _du_rc _platform
+  local _now _dur _bytes _reason _path_json _id_json _du_out _du_rc _platform
   _now="$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null)" || _now="$(date +%s)"
   [[ -n "$_now" ]] || _now="unknown"
-  # Both operands are validated before the arithmetic expansion: a
-  # capture that came back empty or garbled -- a failed date(1), a
-  # truncated read, anything at all -- must never reach the arithmetic.
-  # Arithmetic on such a string is a syntax error, and a syntax error
-  # aborts this trap outright: no record, and teardown skipped with it.
-  # On any doubt the duration is recorded as null instead of computed.
-  _end_ts="$(date +%s 2>/dev/null)"
-  _start_ts="${_SCODE_START_TS:-}"
-  if [[ "$_end_ts" =~ ^[0-9]+$ && "$_start_ts" =~ ^[0-9]+$ ]]; then
-    _dur=$(( _end_ts - _start_ts ))
-  else
-    _dur="null"
-  fi
+  # The shell's own clock: no process, and never an empty reading.
+  _dur=$(( SECONDS - _SCODE_START_SECONDS ))
   _bytes=""
   _reason="no_scratch"
   _path_json="null"
@@ -5139,14 +5433,14 @@ write_account_record() {
 # any exit path exists, so an inherited environment cannot aim the
 # trap's pending-file, busy-mark, or log-directory cleanup at an
 # unrelated path or forge an armed accounting flag on runs that leave
-# before the runners start. _SCODE_ACCOUNT_PARENTS is absent on purpose:
+# before the runners start. _SCODE_ACCOUNT_SINK is absent on purpose:
 # it is first assigned at arming, after option parsing, and
 # write_account_record reads it only when accounting is armed, so an
 # init line here would be dead. The startup unset list already clears
 # any inherited value.
 _SCODE_PENDING_INT_FILE=""
 _SCODE_TRAP_BUSY=""
-_SCODE_TRAP_BUSY_DIR=""
+_SCODE_RUN_DIR=""
 _SCODE_LOG_TMP_DIR=""
 _SCODE_ACCOUNT_ARMED=0
 trap '_scode_trap_rc=$?
@@ -5171,7 +5465,7 @@ trap '_scode_trap_rc=$?
       # status, and those must survive a dead reader.
       trap "" PIPE
       cleanup_strict_identity
-      write_account_record "$_scode_trap_rc" || true; cleanup_no_sandbox_link; if [[ -n "${_SCODE_PENDING_INT_FILE:-}" ]]; then rm -f "${_SCODE_PENDING_INT_FILE}" 2>/dev/null || true; fi; if [[ -n "${_SCODE_TRAP_BUSY_DIR:-}" ]]; then rm -rf "${_SCODE_TRAP_BUSY_DIR}" 2>/dev/null || true; fi; if [[ -n "${_SCODE_LOG_TMP_DIR:-}" ]]; then rm -rf "${_SCODE_LOG_TMP_DIR}" 2>/dev/null || true; fi' EXIT
+      write_account_record "$_scode_trap_rc" || true; cleanup_no_sandbox_link; if [[ -n "${_SCODE_RUN_DIR:-}" ]]; then rm -rf "${_SCODE_RUN_DIR}" 2>/dev/null || true; fi; if [[ -n "${_SCODE_LOG_TMP_DIR:-}" ]]; then rm -rf "${_SCODE_LOG_TMP_DIR}" 2>/dev/null || true; fi' EXIT
 
 # A fatal signal kills bash while $? still holds the last command's status,
 # so the EXIT trap above would record that stale status (typically 0) as
@@ -5338,7 +5632,8 @@ while [[ $# -gt 0 ]]; do
         error "--config specified more than once"
         exit 1
       fi
-      CONFIG_FILE="$(expand_path "$2")"
+      absolute_path_var "$2"
+      CONFIG_FILE="$_sc_absolute_path"
       CONFIG_FILE_EXPLICIT=1
       CLI_CONFIG_SEEN=1
       shift 2
@@ -5377,7 +5672,8 @@ while [[ $# -gt 0 ]]; do
         error "--cwd specified more than once"
         exit 1
       fi
-      PROJECT_DIR="$(expand_path "$2")"
+      absolute_path_var "$2"
+      PROJECT_DIR="$_sc_absolute_path"
       CLI_CWD_SEEN=1
       shift 2
       ;;
@@ -5424,7 +5720,8 @@ while [[ $# -gt 0 ]]; do
         error "--log specified more than once"
         exit 1
       fi
-      LOG_FILE="$(expand_output_path "$2")"
+      expand_output_path "$2"
+      LOG_FILE="$_sc_output_path"
       CLI_LOG_SEEN=1
       shift 2
       ;;
@@ -5483,15 +5780,10 @@ if [[ -n "${_SCODE_ACCOUNT_FILE}" && ( -L "${_SCODE_ACCOUNT_FILE}" || ( -e "${_S
   printf 'scode: SCODE_ACCOUNT_FILE is not a regular file (symlinks are rejected too); accounting disabled\n' >&2 || true
   _SCODE_ACCOUNT_FILE=""
 fi
-# An "x" slot means an ancestor was missing or unreadable at arm time;
-# the documented contract is a parent that already exists.
-if [[ -n "${_SCODE_ACCOUNT_FILE}" ]]; then
-  _SCODE_ACCOUNT_PARENTS="$(_scode_sink_parents_fingerprint "${_SCODE_ACCOUNT_FILE}")"
-  if [[ -z "${_SCODE_ACCOUNT_PARENTS}" || "${_SCODE_ACCOUNT_PARENTS}" == *x* ]]; then
-    printf 'scode: could not read every directory on the SCODE_ACCOUNT_FILE path; accounting disabled\n' >&2 || true
-    _SCODE_ACCOUNT_FILE=""
-    _SCODE_ACCOUNT_PARENTS=""
-  fi
+# The documented contract is a parent that already exists.
+if [[ -n "${_SCODE_ACCOUNT_FILE}" && ! -d "${_SCODE_ACCOUNT_FILE%/*}/" ]]; then
+  printf 'scode: could not read every directory on the SCODE_ACCOUNT_FILE path; accounting disabled\n' >&2 || true
+  _SCODE_ACCOUNT_FILE=""
 fi
 if [[ -n "${_SCODE_ACCOUNT_FILE}" ]]; then
   # The record append travels through this descriptor, opened once here
@@ -5506,21 +5798,14 @@ if [[ -n "${_SCODE_ACCOUNT_FILE}" ]]; then
   # write-time checks still run and drop the record when the path no
   # longer leads to the file this descriptor holds open.
   if { exec 4>>"${_SCODE_ACCOUNT_FILE}"; } 2>/dev/null; then
-    if [[ "${SCODE_STAT_FLAVOR}" == "gnu" ]]; then
-      _SCODE_ACCOUNT_SINK="$(stat -L -c '%d:%i' "${_SCODE_ACCOUNT_FILE}" 2>/dev/null || true)"
-    else
-      _SCODE_ACCOUNT_SINK="$(stat -L -f '%d:%i' "${_SCODE_ACCOUNT_FILE}" 2>/dev/null || true)"
-    fi
-    if [[ -z "${_SCODE_ACCOUNT_SINK}" ]]; then
+    if ! _SCODE_ACCOUNT_SINK="$(sink_identity "${_SCODE_ACCOUNT_FILE}")"; then
       printf 'scode: could not identify the accounting sink; accounting disabled\n' >&2 || true
       _SCODE_ACCOUNT_FILE=""
-      _SCODE_ACCOUNT_PARENTS=""
       { exec 4>&-; } 2>/dev/null || true
     fi
   else
     printf 'scode: could not open the accounting sink; accounting disabled\n' >&2 || true
     _SCODE_ACCOUNT_FILE=""
-    _SCODE_ACCOUNT_PARENTS=""
   fi
 fi
 
@@ -5538,12 +5823,35 @@ fi
 
 validate_path "${PROJECT_DIR}"
 
+# Resolve what the options name with one process. An entry that is relative
+# to a project directory reached through a link is resolved after it instead.
+_sc_prime=("$PROJECT_DIR" "$CONFIG_FILE" "${PROJECT_DIR%/}/.scode.yaml" "${TMPDIR:-}" "$SCODE_CALLER_SSH_AUTH_SOCK")
+if [[ -z "$CONFIG_FILE" && -n "${SCODE_CONFIG:-}" && "$SCODE_CONFIG" != *[[:cntrl:]]* ]]; then
+  absolute_path_var "$SCODE_CONFIG"
+  _sc_prime+=("$_sc_absolute_path")
+fi
+case "${COMMAND[0]}" in
+  /*) _sc_prime+=("${COMMAND[0]}") ;;
+  */*) _sc_prime+=("${PROJECT_DIR}/${COMMAND[0]}") ;;
+esac
+for dir in ${CLI_ALLOWED[@]+"${CLI_ALLOWED[@]}"} ${CLI_BLOCKED[@]+"${CLI_BLOCKED[@]}"} \
+    ${CLI_ALLOWED_STAGED[@]+"${CLI_ALLOWED_STAGED[@]}"} ${CLI_ALLOWED_RO[@]+"${CLI_ALLOWED_RO[@]}"}; do
+  access_path_var "$dir" "$PROJECT_DIR"
+  _sc_prime+=("$_sc_access_path")
+done
+# scode itself, and its helpers in a source tree or beside an installed link.
+_sc_scode_path="$0"
+[[ "$_sc_scode_path" == /* ]] || _sc_scode_path="${PWD}/${_sc_scode_path#./}"
+_sc_prime+=("$_sc_scode_path" "${_sc_scode_path%/*}/lib/no-sandbox.js" "${_sc_scode_path%/*}/../lib/scode/no-sandbox.js")
+prime_realpaths "${_sc_prime[@]}"
+
 if [[ ! -d "${PROJECT_DIR}" ]]; then
   error "project directory does not exist: ${PROJECT_DIR}"
   exit 1
 fi
 
-PROJECT_DIR="$(_realpath "${PROJECT_DIR}")"
+realpath_var "$PROJECT_DIR"
+PROJECT_DIR="$_sc_realpath"
 
 # Resolve command paths from the requested working directory. Relative command
 # paths and relative PATH entries otherwise resolve against the caller's PWD,
@@ -5567,7 +5875,8 @@ else
 fi
 if [[ -n "$_command_lookup" && -e "$_command_lookup" ]]; then
   validate_path "$_command_lookup"
-  COMMAND_BINARY_PATH="$(_realpath "$_command_lookup")"
+  realpath_var "$_command_lookup"
+  COMMAND_BINARY_PATH="$_sc_realpath"
   validate_path "$COMMAND_BINARY_PATH"
   # Execute the same canonical object that passed validation. A second PATH
   # lookup after policy construction would reintroduce a TOCTOU substitution.
@@ -5588,18 +5897,22 @@ detect_platform
 if [[ "$PLATFORM" == "darwin" ]]; then
   _tmp_root="/private/tmp"
   if [[ -n "${TMPDIR:-}" && ! "$TMPDIR" =~ [[:cntrl:]] ]]; then
-    _tmp_candidate="$(_realpath "$TMPDIR")"
-    _tmp_owner="$(stat -f '%u' "$_tmp_candidate" 2>/dev/null || true)"
-    _tmp_mode="$(stat -f '%Lp' "$_tmp_candidate" 2>/dev/null || true)"
-    if [[ "$_tmp_candidate" == /private/var/folders/*/T && -d "$_tmp_candidate" && \
-          "$_tmp_owner" == "$UID" && "$_tmp_mode" == "700" ]]; then
-      _tmp_root="$_tmp_candidate"
+    # A relative TMPDIR is resolved against the invoking directory.
+    _tmp_candidate="$TMPDIR"
+    [[ "$_tmp_candidate" == /* ]] || _tmp_candidate="${PWD}/${_tmp_candidate}"
+    realpath_var "$_tmp_candidate"
+    if [[ "$_sc_realpath" == /private/var/folders/*/T && -d "$_sc_realpath" ]] && \
+        [[ "$(stat_fields '%u %a' '%u %Lp' "$_sc_realpath")" == "$UID 700" ]]; then
+      _tmp_root="$_sc_realpath"
     fi
   fi
   if [[ "$DRY_RUN" -eq 1 ]]; then
     SAFE_DARWIN_TMPDIR="${_tmp_root%/}/scode.${UID}.dry-run"
-  elif SCODE_DARWIN_TMPDIR="$(mktemp -d "${_tmp_root%/}/scode.${UID}.XXXXXX")"; then
-    chmod 700 "$SCODE_DARWIN_TMPDIR"
+  elif SCODE_DARWIN_TMPDIR="$(exec mktemp -d "${_tmp_root%/}/scode.${UID}.XXXXXX")"; then
+    # mktemp makes the directory with mode 0700 less the umask.
+    if [[ ! -r "$SCODE_DARWIN_TMPDIR" || ! -w "$SCODE_DARWIN_TMPDIR" || ! -x "$SCODE_DARWIN_TMPDIR" ]]; then
+      chmod 700 "$SCODE_DARWIN_TMPDIR"
+    fi
     SAFE_DARWIN_TMPDIR="$SCODE_DARWIN_TMPDIR"
     TMPDIR="${SCODE_DARWIN_TMPDIR}/"
     export TMPDIR
@@ -5645,9 +5958,7 @@ if [[ "${DRY_RUN}" -eq 0 ]]; then
 fi
 
 DETECTED_HARNESS=""
-if DETECTED_HARNESS="$(detect_harness)"; then
-  :
-else
+if ! detect_harness; then
   warning "'${COMMAND[0]}' is not a known harness — sandbox behavior has not been tested for this command"
 fi
 
@@ -5656,11 +5967,17 @@ fi
 # Priority: --config flag > SCODE_CONFIG env var > default path
 if [[ -z "${CONFIG_FILE}" ]]; then
   if [[ -n "${SCODE_CONFIG:-}" ]]; then
-    CONFIG_FILE="$(expand_path "${SCODE_CONFIG}")"
+    absolute_path_var "$SCODE_CONFIG"
+    CONFIG_FILE="$_sc_absolute_path"
     CONFIG_FILE_EXPLICIT=1
   else
     CONFIG_FILE="${DEFAULT_CONFIG_FILE}"
   fi
+fi
+
+if [[ "${CONFIG_FILE_EXPLICIT}" -eq 1 ]]; then
+  realpath_var "$CONFIG_FILE"
+  CONFIG_FILE="$_sc_realpath"
 fi
 
 if [[ "${CONFIG_FILE_EXPLICIT}" -eq 1 && ! -f "${CONFIG_FILE}" ]]; then
@@ -5697,18 +6014,18 @@ if [[ -f "${PROJECT_CONFIG_FILE}" ]]; then
     error "failed to open project config: ${PROJECT_CONFIG_FILE}"
     exit 1
   fi
-  _project_cfg_path_identity="$(_stat_field inode "$PROJECT_CONFIG_FILE")"
-  _project_cfg_fd_identity="$(_stat_field inode /dev/fd/8)"
-  _project_cfg_owner_links="$(_stat_field owner_links /dev/fd/8)"
-  _project_cfg_canonical="$(_realpath "$PROJECT_CONFIG_FILE")"
-  if [[ -z "$_project_cfg_path_identity" || "$_project_cfg_path_identity" != "$_project_cfg_fd_identity" || \
-        "$_project_cfg_owner_links" != "${UID}:1" || \
-        "$_project_cfg_canonical" != "$PROJECT_CONFIG_FILE" ]]; then
+  # Two lines, "<inode> <owner> <links> <size>": the path, then the descriptor.
+  _project_cfg_stat="$(stat_fields '%i %u %h %s' '%i %u %l %z' "$PROJECT_CONFIG_FILE" /dev/fd/8)" || _project_cfg_stat=""
+  _project_cfg_fd_stat="${_project_cfg_stat#*$'\n'}"
+  realpath_var "$PROJECT_CONFIG_FILE"
+  if [[ "$_project_cfg_stat" != *$'\n'* || "${_project_cfg_stat%% *}" != "${_project_cfg_fd_stat%% *}" || \
+        "$_project_cfg_fd_stat" != *" ${UID} 1 "* || \
+        "$_sc_realpath" != "$PROJECT_CONFIG_FILE" ]]; then
     exec 8<&-
     error "refusing unsafe project config (must be an owned, single-link regular file in the project root): ${PROJECT_CONFIG_FILE}"
     exit 1
   fi
-  parse_config "${PROJECT_CONFIG_FILE}" "PROJECT" 8
+  parse_config "${PROJECT_CONFIG_FILE}" "PROJECT" 8 "${_project_cfg_fd_stat##* }"
   exec 8<&-
 fi
 
@@ -5752,8 +6069,10 @@ fi
 # independently of which files the model read. This mode keeps inference usable
 # but makes the proved bulk-history channel unavailable at the OS boundary.
 if [[ "$GROK_DEFENSE" -eq 1 && "$DETECTED_HARNESS" == "grok" ]]; then
-  _account_home_real="$(_realpath "$ACCOUNT_HOME")"
-  _effective_home_real="$(_realpath "$HOME")"
+  realpath_var "$ACCOUNT_HOME"
+  _account_home_real="$_sc_realpath"
+  realpath_var "$HOME"
+  _effective_home_real="$_sc_realpath"
   if [[ "$PROJECT_DIR" == "/" || "$PROJECT_DIR" == "$_account_home_real" || "$PROJECT_DIR" == "$_effective_home_real" ]]; then
     error "grok_defense refuses a project rooted at ${PROJECT_DIR}"
     error "choose a dedicated repository directory; the project itself is readable by Grok"
@@ -5778,15 +6097,53 @@ if [[ ${KEEP_ENV_NAMES[0]+_} && "${SCRUB_ENV}" -ne 1 ]]; then
   warning "--keep-env has no effect without --scrub-env: ${KEEP_ENV_NAMES[*]}"
 fi
 
+# Resolve what the configuration adds, and the state of the harness, with at
+# most one more process.
+_sc_prime=()
+for dir in ${CLI_ALLOWED[@]+"${CLI_ALLOWED[@]}"} ${CONFIG_ALLOWED[@]+"${CONFIG_ALLOWED[@]}"} \
+    ${CLI_BLOCKED[@]+"${CLI_BLOCKED[@]}"} ${CONFIG_BLOCKED[@]+"${CONFIG_BLOCKED[@]}"} \
+    ${PROJECT_ALLOWED[@]+"${PROJECT_ALLOWED[@]}"} ${PROJECT_BLOCKED[@]+"${PROJECT_BLOCKED[@]}"} \
+    ${CLI_ALLOWED_STAGED[@]+"${CLI_ALLOWED_STAGED[@]}"} ${CONFIG_ALLOWED_STAGED[@]+"${CONFIG_ALLOWED_STAGED[@]}"} \
+    ${CLI_ALLOWED_RO[@]+"${CLI_ALLOWED_RO[@]}"} ${CONFIG_ALLOWED_RO[@]+"${CONFIG_ALLOWED_RO[@]}"}; do
+  access_path_var "$dir" "$PROJECT_DIR"
+  _sc_prime+=("$_sc_access_path")
+done
+if [[ "$STRICT" -eq 1 ]] && get_harness_config_paths "${DETECTED_HARNESS:-}"; then
+  _sc_prime+=("${HARNESS_CONFIG_PATHS[@]}")
+fi
+if [[ "$PLATFORM" == "linux" ]]; then
+  _sc_prime+=("${XDG_RUNTIME_DIR:-}")
+fi
+realpath_var "$_sc_scode_path" || true
+if [[ -f "${_sc_realpath%/*}/lib/no-sandbox.js" ]]; then
+  _sc_prime+=("${_sc_realpath%/*}/lib/no-sandbox.js")
+else
+  parent_path_var "${_sc_realpath%/*}"
+  _sc_prime+=("${_sc_parent_path%/}/lib/scode/no-sandbox.js")
+fi
+if [[ "$PLATFORM" == "linux" ]]; then
+  # Each block and privilege tool is masked at its canonical path.
+  _sc_prime+=("${DEFAULT_BLOCKED[@]}" "${LINUX_EXTRA_BLOCKED[@]}")
+  for dir in "${LINUX_PRIVILEGE_TOOLS[@]}"; do
+    _sc_prime+=("${_SCODE_PRIVILEGE_ROOT:-}${dir}")
+  done
+fi
+prime_realpaths ${_sc_prime[@]+"${_sc_prime[@]}"}
+if [[ "$PLATFORM" == "darwin" || ${CLI_ALLOWED[0]+_} || ${CONFIG_ALLOWED[0]+_} ]]; then
+  prime_links "${DEFAULT_BLOCKED[@]}" "${DARWIN_EXTRA_BLOCKED[@]}" "${LINUX_EXTRA_BLOCKED[@]}"
+fi
+
 # Resolve CLI/config blocked+allowed paths relative to project dir.
 # This keeps --block/--allow semantics stable regardless of caller PWD.
 RESOLVED_CLI_ALLOWED=()
 for dir in ${CLI_ALLOWED[@]+"${CLI_ALLOWED[@]}"}; do
-  RESOLVED_CLI_ALLOWED+=("$(resolve_access_path "$dir" "$PROJECT_DIR")")
+  resolve_access_path_var "$dir" "$PROJECT_DIR"
+  RESOLVED_CLI_ALLOWED+=("$_sc_resolved_access_path")
 done
 RESOLVED_CONFIG_ALLOWED=()
 for dir in ${CONFIG_ALLOWED[@]+"${CONFIG_ALLOWED[@]}"}; do
-  RESOLVED_CONFIG_ALLOWED+=("$(resolve_access_path "$dir" "$PROJECT_DIR")")
+  resolve_access_path_var "$dir" "$PROJECT_DIR"
+  RESOLVED_CONFIG_ALLOWED+=("$_sc_resolved_access_path")
 done
 # Blocks are canonicalized for policy comparisons. The *_WRITTEN arrays keep
 # each block's spelling before link resolution (empty when it is the same),
@@ -5794,18 +6151,20 @@ done
 RESOLVED_CLI_BLOCKED=()
 RESOLVED_CLI_BLOCKED_WRITTEN=()
 for dir in ${CLI_BLOCKED[@]+"${CLI_BLOCKED[@]}"}; do
-  RESOLVED_CLI_BLOCKED+=("$(resolve_access_path "$dir" "$PROJECT_DIR")")
-  _written_block="$(written_access_path "$dir" "$PROJECT_DIR")"
-  [[ "$_written_block" == "${RESOLVED_CLI_BLOCKED[${#RESOLVED_CLI_BLOCKED[@]}-1]}" ]] && _written_block=""
-  RESOLVED_CLI_BLOCKED_WRITTEN+=("$_written_block")
+  resolve_access_path_var "$dir" "$PROJECT_DIR"
+  RESOLVED_CLI_BLOCKED+=("$_sc_resolved_access_path")
+  written_access_path_var "$dir" "$PROJECT_DIR"
+  [[ "$_sc_written_access_path" == "$_sc_resolved_access_path" ]] && _sc_written_access_path=""
+  RESOLVED_CLI_BLOCKED_WRITTEN+=("$_sc_written_access_path")
 done
 RESOLVED_CONFIG_BLOCKED=()
 RESOLVED_CONFIG_BLOCKED_WRITTEN=()
 for dir in ${CONFIG_BLOCKED[@]+"${CONFIG_BLOCKED[@]}"}; do
-  RESOLVED_CONFIG_BLOCKED+=("$(resolve_access_path "$dir" "$PROJECT_DIR")")
-  _written_block="$(written_access_path "$dir" "$PROJECT_DIR")"
-  [[ "$_written_block" == "${RESOLVED_CONFIG_BLOCKED[${#RESOLVED_CONFIG_BLOCKED[@]}-1]}" ]] && _written_block=""
-  RESOLVED_CONFIG_BLOCKED_WRITTEN+=("$_written_block")
+  resolve_access_path_var "$dir" "$PROJECT_DIR"
+  RESOLVED_CONFIG_BLOCKED+=("$_sc_resolved_access_path")
+  written_access_path_var "$dir" "$PROJECT_DIR"
+  [[ "$_sc_written_access_path" == "$_sc_resolved_access_path" ]] && _sc_written_access_path=""
+  RESOLVED_CONFIG_BLOCKED_WRITTEN+=("$_sc_written_access_path")
 done
 GROK_MANDATORY_BLOCKED=()
 if [[ "$GROK_DEFENSE" -eq 1 && "$DETECTED_HARNESS" == "grok" ]]; then
@@ -5827,15 +6186,17 @@ if [[ "$GROK_DEFENSE" -eq 1 && "$DETECTED_HARNESS" == "grok" ]]; then
 fi
 RESOLVED_PROJECT_ALLOWED=()
 for dir in ${PROJECT_ALLOWED[@]+"${PROJECT_ALLOWED[@]}"}; do
-  RESOLVED_PROJECT_ALLOWED+=("$(resolve_access_path "$dir" "$PROJECT_DIR")")
+  resolve_access_path_var "$dir" "$PROJECT_DIR"
+  RESOLVED_PROJECT_ALLOWED+=("$_sc_resolved_access_path")
 done
 RESOLVED_PROJECT_BLOCKED=()
 RESOLVED_PROJECT_BLOCKED_WRITTEN=()
 for dir in ${PROJECT_BLOCKED[@]+"${PROJECT_BLOCKED[@]}"}; do
-  RESOLVED_PROJECT_BLOCKED+=("$(resolve_access_path "$dir" "$PROJECT_DIR")")
-  _written_block="$(written_access_path "$dir" "$PROJECT_DIR")"
-  [[ "$_written_block" == "${RESOLVED_PROJECT_BLOCKED[${#RESOLVED_PROJECT_BLOCKED[@]}-1]}" ]] && _written_block=""
-  RESOLVED_PROJECT_BLOCKED_WRITTEN+=("$_written_block")
+  resolve_access_path_var "$dir" "$PROJECT_DIR"
+  RESOLVED_PROJECT_BLOCKED+=("$_sc_resolved_access_path")
+  written_access_path_var "$dir" "$PROJECT_DIR"
+  [[ "$_sc_written_access_path" == "$_sc_resolved_access_path" ]] && _sc_written_access_path=""
+  RESOLVED_PROJECT_BLOCKED_WRITTEN+=("$_sc_written_access_path")
 done
 
 # Project allow rules are never authoritative. An allow already covered by a
@@ -5911,7 +6272,8 @@ for _source in CLI CONFIG; do
       error "--allow-staged / allowed_staged refuses a symlinked base file: ${dir}; use a regular base file"
       exit 1
     fi
-    _staged="$(resolve_access_path "$dir" "$PROJECT_DIR")"
+    resolve_access_path_var "$dir" "$PROJECT_DIR"
+    _staged="$_sc_resolved_access_path"
     validate_path "$_staged"
     if [[ -e "$_staged" && ! -f "$_staged" ]]; then
       error "staged allowed path must be a file: ${_staged}"
@@ -5937,19 +6299,21 @@ for _source in CLI CONFIG; do
   done
 done
 for dir in ${PROJECT_ALLOWED_STAGED[@]+"${PROJECT_ALLOWED_STAGED[@]}"}; do
-  resolve_access_path "$dir" "$PROJECT_DIR" >/dev/null
+  resolve_access_path_var "$dir" "$PROJECT_DIR"
   warning "ignoring project config allowed_staged path (project config is restrictive-only): ${dir}"
 done
 
 # Read-only authority is separate: it must never remove a write block.
 ALL_ALLOWED_RO=()
 for dir in ${CLI_ALLOWED_RO[@]+"${CLI_ALLOWED_RO[@]}"}; do
-  _resolved_ro="$(resolve_access_path "$dir" "$PROJECT_DIR")"
+  resolve_access_path_var "$dir" "$PROJECT_DIR"
+  _resolved_ro="$_sc_resolved_access_path"
   validate_path "$_resolved_ro"
   ALL_ALLOWED_RO+=("$_resolved_ro")
 done
 for dir in ${CONFIG_ALLOWED_RO[@]+"${CONFIG_ALLOWED_RO[@]}"}; do
-  _resolved_ro="$(resolve_access_path "$dir" "$PROJECT_DIR")"
+  resolve_access_path_var "$dir" "$PROJECT_DIR"
+  _resolved_ro="$_sc_resolved_access_path"
   validate_path "$_resolved_ro"
   _ro_conflict=0
   for _block in ${RESOLVED_CLI_BLOCKED[@]+"${RESOLVED_CLI_BLOCKED[@]}"}; do
@@ -5961,7 +6325,7 @@ for dir in ${CONFIG_ALLOWED_RO[@]+"${CONFIG_ALLOWED_RO[@]}"}; do
   [[ "$_ro_conflict" -eq 0 ]] && ALL_ALLOWED_RO+=("$_resolved_ro")
 done
 for dir in ${PROJECT_ALLOWED_RO[@]+"${PROJECT_ALLOWED_RO[@]}"}; do
-  resolve_access_path "$dir" "$PROJECT_DIR" >/dev/null
+  resolve_access_path_var "$dir" "$PROJECT_DIR"
   warning "ignoring project config allowed_ro path (project config is restrictive-only): ${dir}"
 done
 for dir in ${ALL_ALLOWED_RO[@]+"${ALL_ALLOWED_RO[@]}"}; do
@@ -6087,6 +6451,13 @@ recorded_keychain_from_preferences() {
   printf '%s\n' "$name"
 }
 
+# True when FILE starts with "#!".
+is_interpreter_script() {
+  local LC_ALL=C start=""
+  { IFS= read -r -n 2 start < "$1"; } 2>/dev/null || true
+  [[ "$start" == "#!" ]]
+}
+
 decide_keychain_reach() {
   local declined="" login_path resolved block login_db default_db home_prefix
   KEYCHAIN_REACH=0
@@ -6132,7 +6503,8 @@ decide_keychain_reach() {
     # one would not be the command env runs.
     if [[ "$at" -gt 1 && "$word" == /* && "$word" != *=* && -e "$word" ]]; then
       launcher="$word"
-      binary="$(_realpath "$word" 2>/dev/null)" || binary=""
+      binary=""
+      realpath_var "$word" 2>/dev/null && binary="$_sc_realpath"
       wrapped_at="$at"
       # The resolved path takes the word's place in env's arguments, so it
       # must not hold "=" either (a link can lead into such a directory).
@@ -6155,14 +6527,15 @@ decide_keychain_reach() {
     declined="the invoked name is not the harness launcher (entry scripts and wrappers are ineligible)"
   elif [[ -z "$binary" || ! -f "$binary" || ! -x "$binary" ]]; then
     declined="the harness target is not a regular executable"
-  elif [[ "$(dd if="$binary" bs=2 count=1 2>/dev/null | od -An -tx1 | tr -d '[:space:]')" == 2321 ]]; then
+  elif is_interpreter_script "$binary"; then
     declined="the resolved harness target is an interpreter entry script (entry scripts and wrappers are ineligible)"
   elif is_same_or_descendant_path "$binary" "$PROJECT_DIR"; then
     declined="the resolved harness executable is inside the project"
   fi
   if [[ -z "$declined" ]]; then
     for login_path in "$LOGIN_STORE_KEYCHAINS" "$LOGIN_STORE_PREFERENCES"; do
-      resolved="$(_realpath "$login_path")"
+      realpath_var "$login_path" || _sc_realpath=""
+      resolved="$_sc_realpath"
       # A redirected store must not expose a different Library subtree.
       if [[ "$resolved" != "$login_path" ]]; then
         declined="path is redirected: ${login_path}"
@@ -6184,7 +6557,8 @@ decide_keychain_reach() {
     # a regular file that, after following links, is still inside the granted
     # directory. Anything else means the child finds no default keychain.
     login_db="$LOGIN_STORE_KEYCHAINS/login.keychain-db"
-    resolved="$(_realpath "$login_db" 2>/dev/null)" || resolved=""
+    resolved=""
+    realpath_var "$login_db" 2>/dev/null && resolved="$_sc_realpath"
     if [[ -z "$resolved" || ! -f "$resolved" ]] ||
         ! is_descendant_path "$resolved" "$LOGIN_STORE_KEYCHAINS"; then
       declined="no login keychain resolves at ${login_db}"
@@ -6220,7 +6594,8 @@ decide_keychain_reach() {
           break
         fi
         [[ "$default_db" == *.keychain && ! -e "$default_db" ]] && default_db="${default_db}-db"
-        resolved="$(_realpath "$default_db" 2>/dev/null)" || resolved=""
+        resolved=""
+        realpath_var "$default_db" 2>/dev/null && resolved="$_sc_realpath"
         if [[ -z "$resolved" ]] || ! is_descendant_path "$resolved" "$LOGIN_STORE_KEYCHAINS"; then
           declined="the recorded ${pref_label} keychain is outside ${LOGIN_STORE_KEYCHAINS}: ${default_db}"
         elif [[ ! -f "$resolved" ]]; then
@@ -6259,7 +6634,8 @@ decide_keychain_reach() {
       # Blocks are stored resolved, so the home is compared resolved too;
       # the two entries beneath it are named, not followed (the Keychains
       # entry is a link to the judged directory).
-      resolved="$(_realpath "$child_home" 2>/dev/null)" || resolved="$child_home"
+      resolved="$child_home"
+      realpath_var "$child_home" 2>/dev/null && resolved="$_sc_realpath"
       for block in ${RESOLVED_CLI_BLOCKED[@]+"${RESOLVED_CLI_BLOCKED[@]}"} \
           ${RESOLVED_CONFIG_BLOCKED[@]+"${RESOLVED_CONFIG_BLOCKED[@]}"} \
           ${RESOLVED_PROJECT_BLOCKED[@]+"${RESOLVED_PROJECT_BLOCKED[@]}"}; do
@@ -6320,6 +6696,7 @@ decide_keychain_reach() {
 LOGIN_KEYCHAIN_DIRECTORIES=()
 login_keychain_directories() {
   local source spelling known found prefs key index name base home_prefix system canonical probe variant recorded
+  local records read_prefs=""
   # The login keychain file is listed beside its directory: when the file
   # is a link, the file it leads to lies somewhere else.
   local -a sources=("$LOGIN_STORE_KEYCHAINS" "$ACCOUNT_HOME/Library/Keychains"
@@ -6333,11 +6710,13 @@ login_keychain_directories() {
     # releases too, where plutil has no -type query. A file that exists and
     # cannot be read may record keychains this rule would miss: the launch
     # stops.
-    [[ -f "$prefs" && -s "$prefs" && -x "$DARWIN_PLIST_READER" ]] || continue
+    [[ -f "$prefs" && -s "$prefs" && -x "$DARWIN_PLIST_READER" && "$prefs" != "$read_prefs" ]] || continue
+    read_prefs="$prefs"
     [[ -r "$prefs" ]] || return 1
     # A file that cannot be parsed is one Security.framework ignores.
-    "$DARWIN_PLIST_READER" -c "Print" "$prefs" >/dev/null 2>&1 || continue
+    records="$(exec "$DARWIN_PLIST_READER" -c "Print" "$prefs" 2>/dev/null)" || continue
     for key in DefaultKeychain LoginKeychain DLDBSearchList; do
+      [[ "$records" == *"$key"* ]] || continue
       # Only an array records keychains. Every element is read, however
       # many there are; an element without a DbName names no keychain.
       probe="$("$DARWIN_PLIST_READER" -c "Print :$key" "$prefs" 2>/dev/null || true)"
@@ -6422,41 +6801,38 @@ login_keychain_directories() {
 }
 
 emit_macos_keychain_service_rule() {
-  local name path escaped seen=$'\n'
+  local name path seen=$'\n'
   if [[ "$KEYCHAIN_REACH" == 1 ]]; then
     if [[ -n "$KEYCHAIN_CHILD_PREFERENCES" ]]; then
       # Every name the path has, since the kernel matches the resolved one,
       # and no directory above it may be renamed or removed to give the
       # path another meaning.
       path_link_spellings "$KEYCHAIN_CHILD_PREFERENCES" || return 1
-      printf '\n; The keychain preference path of the HOME given to the harness: it was\n'
-      printf '; judged absent or linked, and must stay so.\n'
-      printf '(deny file-write*\n'
+      _sc_profile+=$'\n; The keychain preference path of the HOME given to the harness: it was\n'
+      _sc_profile+=$'; judged absent or linked, and must stay so.\n'
+      _sc_profile+=$'(deny file-write*\n'
       for path in "${LINK_SPELLINGS[@]}"; do
-        escaped="$(sbpl_escape "$path")" || return 1
-        [[ -n "$escaped" ]] || return 1
-        printf '  (literal "%s")\n' "$escaped"
+        sbpl_escape "$path" || return 1
+        _sc_profile+="  (literal \"${_sc_sbpl}\")"$'\n'
         # A directory above the file that does not exist yet could be made
         # as a link to somewhere writable: it may not be created at all.
         path="${path%/*}"
         while [[ -n "$path" && ! -e "$path" && ! -L "$path" ]]; do
-          escaped="$(sbpl_escape "$path")" || return 1
-          [[ -n "$escaped" ]] || return 1
-          printf '  (literal "%s")\n' "$escaped"
+          sbpl_escape "$path" || return 1
+          _sc_profile+="  (literal \"${_sc_sbpl}\")"$'\n'
           path="${path%/*}"
         done
       done
-      printf ')\n'
-      printf '(deny file-write-unlink\n'
+      _sc_profile+=$')\n'
+      _sc_profile+=$'(deny file-write-unlink\n'
       # The Keychains entry of that HOME is the link that was judged: it may
       # not be removed and replaced either.
       for path in "${LINK_SPELLINGS[@]}"; do
         # Under every name the home has, as for the preference path.
         case "$path" in
           */Library/Preferences/com.apple.security.plist)
-            escaped="$(sbpl_escape "${path%/Preferences/*}/Keychains")" || return 1
-            [[ -n "$escaped" ]] || return 1
-            printf '  (literal "%s")\n' "$escaped"
+            sbpl_escape "${path%/Preferences/*}/Keychains" || return 1
+            _sc_profile+="  (literal \"${_sc_sbpl}\")"$'\n'
             ;;
         esac
       done
@@ -6467,43 +6843,41 @@ emit_macos_keychain_service_rule() {
             *$'\n'"$path"$'\n'*) ;;
             *)
               seen="${seen}${path}"$'\n'
-              escaped="$(sbpl_escape "$path")" || return 1
-              [[ -n "$escaped" ]] || return 1
-              printf '  (literal "%s")\n' "$escaped"
+              sbpl_escape "$path" || return 1
+              _sc_profile+="  (literal \"${_sc_sbpl}\")"$'\n'
               ;;
           esac
           path="${path%/*}"
         done
       done
-      printf ')\n'
+      _sc_profile+=$')\n'
     fi
     return 0
   fi
-  printf '\n; Keychain services (final): no authorization session can be made without an\n'
-  printf '; applied login-store grant and a resolvable login keychain, so the dialog for a\n'
-  printf '; missing default keychain cannot be requested. File grants do not reopen these.\n'
-  printf '(deny mach-lookup\n'
+  _sc_profile+=$'\n; Keychain services (final): no authorization session can be made without an\n'
+  _sc_profile+=$'; applied login-store grant and a resolvable login keychain, so the dialog for a\n'
+  _sc_profile+=$'; missing default keychain cannot be requested. File grants do not reopen these.\n'
+  _sc_profile+=$'(deny mach-lookup\n'
   for name in "${DARWIN_KEYCHAIN_UI_SERVICES[@]}"; do
-    printf '  (global-name "%s")\n' "$name"
+    _sc_profile+="  (global-name \"${name}\")"$'\n'
   done
-  printf ')\n'
-  printf '; The login keychain directories and the user keychains recorded in the\n'
-  printf '; preference file stay closed without the grant, whatever was allowed above:\n'
-  printf '; securityd is reachable, and the files must not be.\n'
-  printf '(deny file-read* file-write*\n'
+  _sc_profile+=$')\n'
+  _sc_profile+=$'; The login keychain directories and the user keychains recorded in the\n'
+  _sc_profile+=$'; preference file stay closed without the grant, whatever was allowed above:\n'
+  _sc_profile+=$'; securityd is reachable, and the files must not be.\n'
+  _sc_profile+=$'(deny file-read* file-write*\n'
   login_keychain_directories || return 1
   for path in "${LOGIN_KEYCHAIN_DIRECTORIES[@]}"; do
     # A path the profile cannot carry stops the launch: a rule that was
     # skipped or emptied would leave the directory open.
-    escaped="$(sbpl_escape "$path")" || return 1
-    [[ -n "$escaped" ]] || return 1
-    printf '  (subpath "%s")\n' "$escaped"
+    sbpl_escape "$path" || return 1
+    _sc_profile+="  (subpath \"${_sc_sbpl}\")"$'\n'
   done
-  printf ')\n'
+  _sc_profile+=$')\n'
   # The rule above names paths. Renaming a directory above one of them would
   # give the files another name, so no such directory may be renamed or
   # removed, whatever was allowed.
-  printf '(deny file-write-unlink\n'
+  _sc_profile+=$'(deny file-write-unlink\n'
   for path in "${LOGIN_KEYCHAIN_DIRECTORIES[@]}"; do
     path="${path%/*}"
     while [[ -n "$path" ]]; do
@@ -6511,15 +6885,14 @@ emit_macos_keychain_service_rule() {
         *$'\n'"$path"$'\n'*) ;;
         *)
           seen="${seen}${path}"$'\n'
-          escaped="$(sbpl_escape "$path")" || return 1
-          [[ -n "$escaped" ]] || return 1
-          printf '  (literal "%s")\n' "$escaped"
+          sbpl_escape "$path" || return 1
+          _sc_profile+="  (literal \"${_sc_sbpl}\")"$'\n'
           ;;
       esac
       path="${path%/*}"
     done
   done
-  printf ')\n'
+  _sc_profile+=$')\n'
 }
 
 CLI_LOGIN_STORE="$LOGIN_STORE"
@@ -6559,7 +6932,8 @@ if [[ "${STRICT}" -eq 1 && "$CLI_TRUST" != "untrusted" ]]; then
   if [[ -n "${_detected_harness}" ]]; then
     if get_harness_config_paths "$_detected_harness"; then
       for _harness_config_path in "${HARNESS_CONFIG_PATHS[@]}"; do
-        _harness_config_path="$(_realpath "$_harness_config_path")"
+        realpath_var "$_harness_config_path"
+        _harness_config_path="$_sc_realpath"
         if ! is_same_or_descendant_path "$_harness_config_path" "$HOME"; then
           warning "strict+${_detected_harness}: ignoring config path that resolves outside HOME: ${_harness_config_path}"
           continue
@@ -6620,8 +6994,8 @@ fi
 if [[ -n "$SCODE_CALLER_SSH_AUTH_SOCK" && "$SCODE_CALLER_SSH_AUTH_SOCK" == /* ]] && \
    ! _contains_control_character "$SCODE_CALLER_SSH_AUTH_SOCK" && \
    [[ -S "$SCODE_CALLER_SSH_AUTH_SOCK" ]]; then
-  _ssh_socket_real="$(_realpath "$SCODE_CALLER_SSH_AUTH_SOCK")"
-  DEFAULT_BLOCKED+=("$_ssh_socket_real")
+  realpath_var "$SCODE_CALLER_SSH_AUTH_SOCK"
+  DEFAULT_BLOCKED+=("$_sc_realpath")
 fi
 
 # Grok defense is an invariant, not an ordinary config preference. Refuse any
@@ -6658,6 +7032,14 @@ is_builtin_block_allowed() {
 ALL_BLOCKED=()
 ALL_BLOCKED_SOURCES=()
 ALL_BLOCKED_ALIASES=()
+
+# The grants are final from here on: resolved, so normalized.
+paths_to_set ${ALL_ALLOWED[@]+"${ALL_ALLOWED[@]}"}
+_sc_allowed_set="$_sc_set" _sc_allowed_above="$_sc_above"
+paths_to_set ${ALL_ALLOWED_RO[@]+"${ALL_ALLOWED_RO[@]}"}
+_sc_allowed_ro_set="$_sc_set" _sc_allowed_ro_above="$_sc_above"
+paths_to_set "$PROJECT_DIR" ${ALL_ALLOWED[@]+"${ALL_ALLOWED[@]}"} ${ALL_ALLOWED_RO[@]+"${ALL_ALLOWED_RO[@]}"}
+_sc_bound_set="$_sc_set" _sc_bound_above="$_sc_above"
 
 # Start with defaults
 for dir in "${DEFAULT_BLOCKED[@]}"; do
@@ -6776,7 +7158,7 @@ if [[ "$STRICT" -eq 1 && ${HARNESS_STRICT_RO[0]+_} ]]; then
       if [[ "$PLATFORM" == "darwin" ]]; then
         path_in_block "$dir" "$_blocked_i" || continue
       else
-        bwrap_mount_path "${ALL_BLOCKED[$_blocked_i]}" || continue
+        block_mount_path "$_blocked_i" || continue
         is_same_or_descendant_path "$dir" "$BWRAP_MOUNT_PATH" || continue
       fi
       _state_blocked=1
@@ -6823,6 +7205,7 @@ if [[ "$PLATFORM" == "linux" ]]; then
   _enforceable_blocked_sources=()
   _enforceable_blocked_aliases=()
   _unavailable_default_blocks=0
+  block_mounts_reset
   for _blocked_i in "${!ALL_BLOCKED[@]}"; do
     dir="${ALL_BLOCKED[$_blocked_i]}"
     _block_source="${ALL_BLOCKED_SOURCES[$_blocked_i]}"
@@ -6832,12 +7215,12 @@ if [[ "$PLATFORM" == "linux" ]]; then
       # Strict mode masks a built-in block only inside a bound tree, at its
       # canonical path (append_bwrap_final_policy).
       _needs_mount=0
-      if bwrap_mount_path "$dir" && \
+      if block_mount_path "$_blocked_i" && \
          strict_block_in_bound_tree "$BWRAP_MOUNT_PATH" "$PROJECT_DIR" 1; then
         _needs_mount=1
       fi
     fi
-    if [[ "$_needs_mount" -eq 1 && ! -e "$dir" && ! -d "$(dirname "$dir")" ]]; then
+    if [[ "$_needs_mount" -eq 1 && ! -e "$dir" && ! -d "${dir%/*}/" ]]; then
       case "$_block_source" in
         config|project|cli)
           error "cannot enforce Linux block because its parent does not exist: ${dir}"
@@ -6857,6 +7240,7 @@ if [[ "$PLATFORM" == "linux" ]]; then
   ALL_BLOCKED=()
   ALL_BLOCKED_SOURCES=()
   ALL_BLOCKED_ALIASES=()
+  block_mounts_reset
   if [[ ${_enforceable_blocked[0]+_} ]]; then
     ALL_BLOCKED=("${_enforceable_blocked[@]}")
     ALL_BLOCKED_SOURCES=("${_enforceable_blocked_sources[@]}")
@@ -6873,8 +7257,10 @@ if [[ "$PLATFORM" == "linux" && "${STRICT}" -eq 0 && ${ALL_ALLOWED[0]+_} && ${AL
   for dir in "${ALL_ALLOWED[@]}"; do
     [[ -z "$dir" || -e "$dir" ]] && continue
     _allow_check="$dir"
-    if [[ -d "$(dirname "$dir")" ]]; then
-      _allow_check="$(_realpath "$(dirname "$dir")")/$(basename "$dir")"
+    parent_path_var "$dir"
+    if [[ -d "$_sc_parent_path" ]]; then
+      realpath_var "$_sc_parent_path" || _sc_realpath=""
+      _allow_check="${_sc_realpath}/${dir##*/}"
     fi
     for bdir in "${ALL_BLOCKED[@]}"; do
       if is_descendant_path "$dir" "$bdir" || is_descendant_path "$_allow_check" "$bdir"; then
@@ -6947,12 +7333,14 @@ fi
 # Node.js preload: patches child_process.spawn/spawnSync/exec/execSync/
 # execFile/execFileSync to inject --no-sandbox for Chromium launches.
 # Resolve lib dir: check source layout (./lib/) then installed layout (../lib/scode/).
-SCODE_DIR="$(cd "$(dirname "$(_realpath "$0")")" && pwd)"
+realpath_var "$_sc_scode_path"
+SCODE_DIR="${_sc_realpath%/*}"
 SCODE_LIB_DIR=""
 if [[ -f "${SCODE_DIR}/lib/no-sandbox.js" ]]; then
   SCODE_LIB_DIR="${SCODE_DIR}/lib"
 elif [[ -f "${SCODE_DIR}/../lib/scode/no-sandbox.js" ]]; then
-  SCODE_LIB_DIR="$(cd "${SCODE_DIR}/../lib/scode" && pwd)"
+  parent_path_var "$SCODE_DIR"
+  SCODE_LIB_DIR="${_sc_parent_path%/}/lib/scode"
 fi
 # --net-proxy-port leaves one loopback port open in a sandbox without
 # network. It never widens a sandbox that has network, so it requires the
@@ -6980,7 +7368,8 @@ if [[ -n "$_scode_net_proxy_port" || -n "$_scode_net_proxy_socket" ]]; then
     fi
     # Bind the socket itself, not a name a link could redirect to another
     # service's socket, and only one this user owns.
-    _scode_net_proxy_socket="$(_realpath "$_scode_net_proxy_socket")"
+    realpath_var "$_scode_net_proxy_socket"
+    _scode_net_proxy_socket="$_sc_realpath"
     if [[ ! -S "$_scode_net_proxy_socket" || ! -O "$_scode_net_proxy_socket" ]]; then
       error "--net-proxy-socket must resolve to a Unix socket owned by the invoking user: ${_scode_net_proxy_socket}"
       exit 1
@@ -7011,7 +7400,8 @@ if [[ -n "${SCODE_LIB_DIR}" && -f "${SCODE_LIB_DIR}/no-sandbox.js" ]]; then
   SCODE_NO_SANDBOX_JS="${SCODE_LIB_DIR}/no-sandbox.js"
   validate_path "$SCODE_NO_SANDBOX_JS"
   _preload_custom_block=0
-  _preload_real="$(_realpath "$SCODE_NO_SANDBOX_JS")"
+  realpath_var "$SCODE_NO_SANDBOX_JS"
+  _preload_real="$_sc_realpath"
   for _blocked_i in "${!ALL_BLOCKED[@]}"; do
     case "${ALL_BLOCKED_SOURCES[$_blocked_i]}" in
       config|project|cli|defense)
@@ -7039,7 +7429,8 @@ if [[ -n "${SCODE_LIB_DIR}" && -f "${SCODE_LIB_DIR}/no-sandbox.js" ]]; then
       SCODE_NO_SANDBOX_LINK="${SCODE_NO_SANDBOX_TMPDIR}/preload.js"
       # Check the alias location before creating the link: resolving it after
       # ln would check the preload target again and miss a block on /tmp.
-      _preload_alias_real="$(_realpath "$SCODE_NO_SANDBOX_TMPDIR")/preload.js"
+      realpath_var "$SCODE_NO_SANDBOX_TMPDIR"
+      _preload_alias_real="${_sc_realpath}/preload.js"
       for _blocked_i in "${!ALL_BLOCKED[@]}"; do
         case "${ALL_BLOCKED_SOURCES[$_blocked_i]}" in
           config|project|cli|defense)
@@ -7120,62 +7511,79 @@ if [[ -n "${COMMAND_BINARY_PATH}" ]]; then
   done
 fi
 
-if [[ "$PLATFORM" == "darwin" ]]; then
-  # macOS: sandbox-exec
+# Write the whole macOS profile into _sc_profile. Paths are compared and copied
+# as bytes: the kernel does the same, and Bash 3.2 is several times slower on
+# long strings in a multibyte locale.
+build_macos_profile() {
+  local LC_ALL=C
+  profile_begin
   if [[ "${STRICT}" -eq 1 ]]; then
     if [[ -n "${LOG_FILE}" ]]; then
       detect_strict_tty_devices 0 1
     else
       detect_strict_tty_devices 0 1 2
     fi
-    PROFILE=$(generate_strict_profile "${PROJECT_DIR}" "${FS_MODE}" "${NET_MODE}" ${ALL_BLOCKED[@]+"${ALL_BLOCKED[@]}"})
+    generate_strict_profile "${PROJECT_DIR}" "${FS_MODE}" "${NET_MODE}" ${ALL_BLOCKED[@]+"${ALL_BLOCKED[@]}"}
   else
-    PROFILE=$(generate_profile "${PROJECT_DIR}" "${FS_MODE}" "${NET_MODE}" ${ALL_BLOCKED[@]+"${ALL_BLOCKED[@]}"})
+    generate_profile "${PROJECT_DIR}" "${FS_MODE}" "${NET_MODE}" ${ALL_BLOCKED[@]+"${ALL_BLOCKED[@]}"}
   fi
 
-  PROFILE="${PROFILE}
-$(emit_macos_staged_grants)"
+  profile_trim
+  profile_begin
+  emit_macos_staged_grants
+  profile_trim
 
   # Read-only exceptions follow writable grants, then restore nested blocks.
+  _ro_parent=""
+  _ro_ancestors=""
   for dir in ${ALL_ALLOWED_RO[@]+"${ALL_ALLOWED_RO[@]}"}; do
-    _esc_ro="$(sbpl_escape "$dir")"
-    PROFILE="${PROFILE}
+    sbpl_escape "$dir"
+    _sc_profile+="
 
 ; Explicit read-only grant
-(allow file-read* process-exec (subpath \"${_esc_ro}\"))
-(deny file-write* (subpath \"${_esc_ro}\"))"
-    _ro_ancestor="$(dirname "$dir")"
-    while :; do
-      PROFILE="${PROFILE}
-(allow file-read-metadata (literal \"$(sbpl_escape "$_ro_ancestor")\"))"
-      [[ "$_ro_ancestor" == / ]] && break
-      _ro_ancestor="$(dirname "$_ro_ancestor")"
-    done
+(allow file-read* process-exec (subpath \"${_sc_sbpl}\"))
+(deny file-write* (subpath \"${_sc_sbpl}\"))"
+    # The directories above it, up to and including "/". Grants beside each
+    # other share them.
+    parent_path_var "$dir"
+    if [[ "$_sc_parent_path" != "$_ro_parent" ]]; then
+      _ro_parent="$_sc_parent_path"
+      _ro_ancestors=""
+      _ro_ancestor="$dir"
+      while [[ -n "$_ro_ancestor" ]]; do
+        _ro_ancestor="${_ro_ancestor%/*}"
+        sbpl_escape "${_ro_ancestor:-/}"
+        _ro_ancestors+="
+(allow file-read-metadata (literal \"${_sc_sbpl}\"))"
+      done
+    fi
+    _sc_profile+="$_ro_ancestors"
   done
-  PROFILE="${PROFILE}
-$(emit_macos_redeny_inside "$PROJECT_DIR" ${ALL_ALLOWED_RO[@]+"${ALL_ALLOWED_RO[@]}"})"
+  profile_begin
+  emit_macos_redeny_inside "$PROJECT_DIR" ${ALL_ALLOWED_RO[@]+"${ALL_ALLOWED_RO[@]}"}
+  profile_trim
 
   # Append allow for command binary if it falls under a blocked path.
   # In sandbox-exec, later rules override earlier ones.
   if [[ -n "${COMMAND_BINARY_PATH}" && "$_command_has_custom_block" -eq 0 ]]; then
     if [[ "$STRICT" -eq 1 ]]; then
-      _esc_bin="$(sbpl_escape "${COMMAND_BINARY_PATH}")"
-      PROFILE="${PROFILE}
+      sbpl_escape "${COMMAND_BINARY_PATH}"
+      _sc_profile+="
 
 ; Strict-mode command binary (exact auto-allow)
 (allow file-read* process-exec
-  (literal \"${_esc_bin}\")
+  (literal \"${_sc_sbpl}\")
 )"
     else
     for _blocked_i in "${!ALL_BLOCKED[@]}"; do
       case "${ALL_BLOCKED_SOURCES[$_blocked_i]}" in default|platform) ;; *) continue ;; esac
       if macos_path_in_block "${COMMAND_BINARY_PATH}" "$_blocked_i"; then
-        _esc_bin="$(sbpl_escape "${COMMAND_BINARY_PATH}")"
-        PROFILE="${PROFILE}
+        sbpl_escape "${COMMAND_BINARY_PATH}"
+        _sc_profile+="
 
 ; Command binary (auto-allow under blocked parent)
 (allow file-read* process-exec
-  (literal \"${_esc_bin}\")
+  (literal \"${_sc_sbpl}\")
 )"
         break
       fi
@@ -7184,43 +7592,60 @@ $(emit_macos_redeny_inside "$PROJECT_DIR" ${ALL_ALLOWED_RO[@]+"${ALL_ALLOWED_RO[
   fi
 
   # Reassert after explicit grants and the exact command auto-allow.
-  PROFILE="${PROFILE}
+  _sc_profile+="
 
 ; Privilege command restriction (after every exec grant)
 (deny process-exec (regex #\"(/|^)(sudo|su|login|doas|pkexec)$\"))"
 
   if [[ "$STRICT" -eq 1 ]]; then
     if [[ "$DRY_RUN" -eq 1 ]]; then
-      PROFILE="${PROFILE}
+      _sc_profile+="
 
 ; Strict teardown is conditional on /usr/bin/python3, the helper, and a successful probe.
 ; When available: protected markers identify descendants; TERM, 1 second grace, then KILL.
 ; Otherwise a warning reports that detached descendants may survive."
-    elif [[ -x /usr/bin/python3 && -f "$SCODE_LIB_DIR/strict-teardown.py" ]]; then
-      SCODE_TEARDOWN_DIR="$(mktemp -d "${_tmp_root%/}/scode.teardown.XXXXXXXX")"
-      cp "$SCODE_LIB_DIR/strict-teardown.py" "$SCODE_TEARDOWN_DIR/helper.py"
-      if _identity_profile="$(/usr/bin/python3 -I "$SCODE_TEARDOWN_DIR/helper.py" prepare "$SCODE_TEARDOWN_DIR")"; then
-        SCODE_TEARDOWN_READY=1
-        PROFILE="${PROFILE}
-${_identity_profile}"
-      fi
+    elif [[ -x /usr/bin/python3 && -f "$SCODE_LIB_DIR/strict-teardown.py" ]] &&
+        { IFS= read -r -d '' SCODE_TEARDOWN_HELPER < "$SCODE_LIB_DIR/strict-teardown.py" || true; } 2>/dev/null &&
+        [[ -n "$SCODE_TEARDOWN_HELPER" ]]; then
+      # The helper was read before the command could change it. This copy
+      # proves beside the command that the kernel can identify this run's
+      # processes, and sweeps after it.
+      SCODE_TEARDOWN_DIR="$(exec mktemp -d "${_tmp_root%/}/scode.teardown.XXXXXXXX")"
+      : > "$SCODE_TEARDOWN_DIR/deny"
+      : > "$SCODE_TEARDOWN_DIR/allow"
+      sbpl_escape "$SCODE_TEARDOWN_DIR"
+      _sc_profile+="
+
+; Per-run strict teardown identity (protected existing files)
+(deny file-write* (subpath \"${_sc_sbpl}\"))
+(deny file-read* (literal \"${_sc_sbpl}/deny\"))
+(allow file-read* (literal \"${_sc_sbpl}/allow\"))"
     else
       warning "strict descendant teardown unavailable: Python/helper missing; detached descendants may survive"
     fi
   fi
 
   # Last rule of every macOS profile; see decide_keychain_reach.
-  if ! _keychain_service_rule="$(emit_macos_keychain_service_rule)"; then
+  # It is empty when the launch reaches the keychain.
+  profile_begin
+  if ! emit_macos_keychain_service_rule; then
     error "cannot write the keychain rule: a keychain path cannot be resolved or carried in the profile"
     exit 1
   fi
-  if [[ -n "$_keychain_service_rule" ]]; then
-    PROFILE="${PROFILE}
-${_keychain_service_rule}"
-  fi
+  profile_trim
+  [[ -z "$_sc_profile" ]] || _sc_sections+=("$_sc_profile")
+  _caller_ifs="$IFS"
+  IFS=$'\n'
+  _sc_profile="${_sc_sections[*]}"
+  IFS="$_caller_ifs"
+}
+
+if [[ "$PLATFORM" == "darwin" ]]; then
+  # macOS: sandbox-exec
+  build_macos_profile
 
   if [[ "${DRY_RUN}" -eq 1 ]]; then
-    echo "${PROFILE}"
+    echo "${_sc_profile}"
     echo ""
     printf '# Command:'
     printf ' %q' "${COMMAND[@]}"
@@ -7231,8 +7656,21 @@ ${_keychain_service_rule}"
     exit 0
   fi
 
+  [[ -z "$SCODE_TEARDOWN_DIR" ]] || SCODE_TEARDOWN_READY=1
+
   # Set working directory (sandbox-exec has no --chdir equivalent)
   cd "${PROJECT_DIR}" || { error "cannot cd to project directory: ${PROJECT_DIR}"; exit 1; }
+  # The directory scode was started from is not the command's business.
+  unset OLDPWD
+
+  # Nothing waits for the proof, and it starts before the command could load
+  # the machine. The command cannot signal it: strict allows no signal to a
+  # process outside its own sandbox. Its message is not shown: a sweep without
+  # a proof makes its own.
+  if [[ "$SCODE_TEARDOWN_READY" -eq 1 ]]; then
+    (trap '' INT TERM HUP QUIT; unset DEVELOPER_DIR; exec /usr/bin/python3 -I -c "$SCODE_TEARDOWN_HELPER" prove "$SCODE_TEARDOWN_DIR") </dev/null >/dev/null 2>&1 &
+    SCODE_TEARDOWN_PROOF=$!
+  fi
 
   # Run sandboxed. The profile travels as a string (-p) rather than a temp
   # file, so teardown never races a profile cleanup; the main shell stays
@@ -7245,18 +7683,18 @@ ${_keychain_service_rule}"
     _profile_comments+=("# profile:")
     while IFS= read -r profile_line; do
       _profile_comments+=("#   ${profile_line}")
-    done <<< "${PROFILE}"
+    done <<< "${_sc_profile}"
     _profile_comments+=("#")
     _profile_comments+=("# Sandbox errors below (grep for 'Operation not permitted' / 'Permission denied'):")
     write_log_header_json "${LOG_FILE}" "${_profile_comments[@]}"
     info "logging to ${LOG_FILE}"
-    if run_with_stderr_log "${LOG_FILE}" run_sandbox_engine_with_closed_fds "$SANDBOX_ENGINE" -p "${PROFILE}" -- "${COMMAND[@]}"; then
+    if run_with_stderr_log "${LOG_FILE}" run_sandbox_engine_with_closed_fds "$SANDBOX_ENGINE" -p "${_sc_profile}" -- "${COMMAND[@]}"; then
       _scode_rc=0
     else
       _scode_rc=$?
     fi
   else
-    if run_engine_forwarding "$SANDBOX_ENGINE" -p "${PROFILE}" -- "${COMMAND[@]}"; then
+    if run_engine_forwarding "$SANDBOX_ENGINE" -p "${_sc_profile}" -- "${COMMAND[@]}"; then
       _scode_rc=0
     else
       _scode_rc=$?
@@ -7266,9 +7704,9 @@ ${_keychain_service_rule}"
 elif [[ "$PLATFORM" == "linux" ]]; then
   # Linux: bubblewrap
   if [[ "${STRICT}" -eq 1 ]]; then
-    build_strict_bwrap_args "${PROJECT_DIR}" "${FS_MODE}" "${NET_MODE}" ${ALL_BLOCKED[@]+"${ALL_BLOCKED[@]}"}
+    build_strict_bwrap_args "${PROJECT_DIR}" "${FS_MODE}" "${NET_MODE}"
   else
-    build_bwrap_args "${PROJECT_DIR}" "${FS_MODE}" "${NET_MODE}" ${ALL_BLOCKED[@]+"${ALL_BLOCKED[@]}"}
+    build_bwrap_args "${PROJECT_DIR}" "${FS_MODE}" "${NET_MODE}"
   fi
 
   append_bwrap_readonly_policy "$PROJECT_DIR"
@@ -7281,8 +7719,7 @@ elif [[ "$PLATFORM" == "linux" ]]; then
     else
     for _blocked_i in "${!ALL_BLOCKED[@]}"; do
       case "${ALL_BLOCKED_SOURCES[$_blocked_i]}" in default|platform) ;; *) continue ;; esac
-      _bdir="${ALL_BLOCKED[$_blocked_i]}"
-      bwrap_mount_path "$_bdir" || continue
+      block_mount_path "$_blocked_i" || continue
       if is_same_or_descendant_path "${COMMAND_BINARY_PATH}" "$BWRAP_MOUNT_PATH"; then
         append_bwrap_read_exception "${COMMAND_BINARY_PATH}"
         break

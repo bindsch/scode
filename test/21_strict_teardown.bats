@@ -25,6 +25,43 @@ check_teardown() {
   [[ "$output" == *"strict descendant teardown unavailable"*"detached descendants may survive"* ]]
 }
 
+@test "strict teardown: a helper that cannot be read is a missing one" {
+  [[ "$(uname -s)" == Darwin ]] || skip "macOS Seatbelt teardown"
+  [[ "$(id -u)" -ne 0 ]] || skip "root reads every file"
+  require_runtime_sandbox
+  mkdir "$TEST_PROJECT/lib"
+  cp "$SCODE_SOURCE" "$TEST_PROJECT/scode"
+  cp "$BATS_TEST_DIRNAME/../lib/"* "$TEST_PROJECT/lib/"
+  run "$TEST_PROJECT/scode" --strict -C "$TEST_PROJECT" -- /usr/bin/true
+  echo "$output"
+  [ "$status" -eq 0 ]
+  [[ "$output" != *"teardown unavailable"* ]]
+  chmod 000 "$TEST_PROJECT/lib/strict-teardown.py"
+  run "$TEST_PROJECT/scode" --strict -C "$TEST_PROJECT" -- /usr/bin/true
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"strict descendant teardown unavailable"*"detached descendants may survive"* ]]
+}
+
+@test "strict teardown: a caller's DEVELOPER_DIR does not reach the helper" {
+  [[ "$(uname -s)" == Darwin ]] || skip "macOS Seatbelt teardown"
+  require_runtime_sandbox
+  # The python3 shim fails with this directory, and would report no teardown.
+  DEVELOPER_DIR="$TEST_PROJECT/none" run "$SCODE" --strict -C "$TEST_PROJECT" -- /bin/sh -c 'echo "$DEVELOPER_DIR"'
+  [ "$status" -eq 0 ]
+  [[ "$output" != *"teardown unavailable"* ]]
+  [[ "$output" == *"$TEST_PROJECT/none"* ]]
+}
+
+@test "strict teardown: the command cannot stop the proof that runs beside it" {
+  [[ "$(uname -s)" == Darwin ]] || skip "macOS Seatbelt teardown"
+  require_runtime_sandbox
+  sleep 60 3>&- & local outside=$!
+  run "$SCODE" --strict -C "$TEST_PROJECT" -- /bin/sh -c "kill -9 $outside"
+  kill -0 "$outside"
+  kill "$outside"
+  [ "$status" -ne 0 ]
+}
+
 @test "strict teardown: dry-run describes the conditional helper and probe" {
   run env _SCODE_PLATFORM=darwin "$SCODE" --dry-run --strict -C "$TEST_PROJECT" -- true
   [ "$status" -eq 0 ]
@@ -34,7 +71,7 @@ check_teardown() {
 
 @test "strict teardown: invalid arguments produce a warning without a traceback" {
   local helper="$BATS_TEST_DIRNAME/../lib/strict-teardown.py" args
-  for args in '' 'bogus' 'bogus directory' 'prepare directory extra'; do
+  for args in '' 'bogus' 'bogus directory' 'cleanup directory extra'; do
     run python3 -I "$helper" $args
     [ "$status" -eq 1 ]
     [[ "$output" == *"scode: strict descendant teardown unavailable:"*"detached descendants may survive"* ]]
@@ -42,14 +79,17 @@ check_teardown() {
   done
 }
 
-@test "strict teardown: prepare verifies the native signal ABI" {
+@test "strict teardown: the sweep verifies the native signal ABI" {
   [[ "$(uname -s)" == Darwin ]] || skip "macOS signal ABI"
   require_runtime_sandbox
   mkdir "$TEST_PROJECT/markers"
-  run /usr/bin/python3 -I "$BATS_TEST_DIRNAME/../lib/strict-teardown.py" prepare "$TEST_PROJECT/markers"
+  touch "$TEST_PROJECT/markers/deny" "$TEST_PROJECT/markers/allow"
+  # scode ignores these signals while it cleans up; the probe must not.
+  run /bin/bash -c "trap '' INT TERM HUP QUIT; exec /usr/bin/python3 -I \"\$@\"" _ \
+    "$BATS_TEST_DIRNAME/../lib/strict-teardown.py" cleanup "$TEST_PROJECT/markers"
   echo "$output"
   [ "$status" -eq 0 ]
-  [[ "$output" == *"Per-run strict teardown identity"* ]]
+  [ -z "$output" ]
 }
 
 @test "strict teardown: empty pidfiles wait for content" {
@@ -58,7 +98,7 @@ check_teardown() {
   [ "$status" -eq 0 ]
 }
 
-@test "strict teardown: prepare refuses an ABI that rejects live tokens" {
+@test "strict teardown: the sweep refuses an ABI that rejects live tokens" {
   run python3 -I "$BATS_TEST_DIRNAME/strict_teardown_checks.py" probe
   echo "$output"
   [ "$status" -eq 0 ]
@@ -81,7 +121,7 @@ check_teardown() {
   # A follow-up INT/TERM/HUP/QUIT to the process group during the exit trap
   # must not kill the helper mid-sweep (review 45578a28): the helper runs in
   # a subshell that ignores them, and ignored dispositions survive exec.
-  run grep -F "(trap '' INT TERM HUP QUIT; exec /usr/bin/python3 -I \"\$SCODE_TEARDOWN_DIR/helper.py\" cleanup" "$SCODE_SOURCE"
+  run grep -F "(trap '' INT TERM HUP QUIT; unset DEVELOPER_DIR; exec /usr/bin/python3 -I -c \"\$SCODE_TEARDOWN_HELPER\" \"\$mode\"" "$SCODE_SOURCE"
   [ "$status" -eq 0 ]
 }
 

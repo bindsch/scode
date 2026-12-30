@@ -4,7 +4,8 @@ load test_helper
 # A launch with the grants and blocks a harness wrapper passes used to start
 # about 1,600 subshells, most of them in the path tests that compare each
 # pair of policy entries. On a machine that is slow to fork that made one
-# launch take minutes. The bound below fails if a per-pair fork comes back.
+# launch take minutes. The bound below fails if a per-pair fork comes back;
+# 27_launch_cost.bats fixes the exact numbers.
 @test "launch: policy construction starts a bounded number of subshells" {
   mkdir -p "$TEST_PROJECT/home/project" "$TEST_PROJECT/home/.tool" "$TEST_PROJECT/home/store"
   export HOME="$TEST_PROJECT/home"
@@ -30,20 +31,19 @@ load test_helper
   local entries
   entries="$(awk '{ d = length($1); if ($1 ~ /^\++$/) { if (d > prev && prev > 0) n++; prev = d } } END { print n + 0 }' "$trace")"
   echo "subshell entries: $entries"
-  [ "$entries" -gt 0 ]
-  [ "$entries" -lt 500 ]
+  [ "$entries" -lt 10 ]
 }
 
-@test "launch: path tests and lower-casing agree with the forking forms" {
+@test "launch: path tests and lower-casing give the expected forms" {
   local helpers="$TEST_PROJECT/helpers.bash"
-  sed -n '/^normalize_match_path() {/,/^paths_overlap_hierarchy() {/p' "$SCODE_SOURCE" | sed '$d' > "$helpers"
+  sed -n '/^NORMALIZED_MATCH_PATH=""/,/^paths_overlap_hierarchy() {/p' "$SCODE_SOURCE" | sed '$d' > "$helpers"
   [ -s "$helpers" ]
   # shellcheck disable=SC1090
   source "$helpers"
   local p
-  for p in "" / // /a /a/ //a//b/ /a/b/// a/ "/A b/C"; do
-    normalize_match_path_var "$p"
-    [ "$NORMALIZED_MATCH_PATH" = "$(normalize_match_path "$p")" ]
+  for p in "|" "/|/" "//|/" "/a|/a" "/a/|/a" "//a//b/|/a//b" "/a/b///|/a/b" "a/|a" "/A b/C|/A b/C"; do
+    normalize_match_path_var "${p%%|*}"
+    [ "$NORMALIZED_MATCH_PATH" = "${p#*|}" ]
   done
   for p in "" /Users/Kane/.Tool "/ÄB/cD" ABCDEFGHIJKLMNOPQRSTUVWXYZ "a.b-C_d"; do
     ascii_lower_var "$p"

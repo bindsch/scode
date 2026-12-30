@@ -7,7 +7,7 @@ The launcher uses Bash and standard Unix tools. macOS needs
 user namespaces. Production checks engine existence, then attempts launch.
 It does not run the test suite's capability probe.
 
-Signal restoration uses `/usr/bin/python3`, with `/usr/bin/perl` as fallback.
+Signal restoration uses `/usr/bin/perl`, with `/usr/bin/python3` as fallback.
 Without both, scode warns and leaves inherited ignored signal dispositions in
 place; a launch-window Ctrl-C can be lost. scode does not inspect or rewrite
 credentials and has no Keychain-tool dependency. Harnesses may use
@@ -41,7 +41,7 @@ The commands run in a fail-fast subshell.
 ```sh
 (
   set -eu
-  RELEASE_TAG="v0.7.3"
+  RELEASE_TAG="v0.8.0"
   git clone --filter=blob:none --branch "$RELEASE_TAG" https://github.com/bindsch/scode.git
   cd scode
   release_commit="$(git rev-parse "$RELEASE_TAG^{commit}")"

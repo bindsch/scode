@@ -22,7 +22,10 @@ commits, tags, pushes, release publication, or tap changes.
 6. Collect matching macOS/Linux coverage XMLs and source-hash sidecars.
    Follow [coverage collection and transfer](development.md#coverage), then run:
    `make coverage-gate COVERAGE_REPORTS="coverage/shell-darwin.cobertura.xml coverage/shell-linux.cobertura.xml"`.
-7. Complete the offline login-store gate below and inspect packaged files.
+7. Run `make launch-gate` and `make policy-compare` on macOS and Linux, and
+   `make launch-gate PARALLEL_LAUNCHES=200` on a Linux host. After a release,
+   replace `test/reference` with its launcher, compressed with `gzip -9n`.
+8. Complete the offline login-store gate below and inspect packaged files.
 
 Do not publish a release based only on dry-run or nested-sandbox skips.
 

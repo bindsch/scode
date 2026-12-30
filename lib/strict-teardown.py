@@ -9,6 +9,7 @@ import ctypes as C
 import errno
 import os
 from pathlib import Path
+import select
 import signal
 import subprocess
 import sys
@@ -20,6 +21,11 @@ SANDBOX_FILTER_PATH = 1
 TERM_SECONDS = 1.0
 KILL_SECONDS = 1.0
 SCAN_SECONDS = 0.05
+# How long the probe may take to start or to end. Only a machine that has
+# almost stopped needs it (27 s for one launch at background priority beside a
+# backup): the probe says when it runs, and an interface that does not work is
+# found out right then.
+PROOF_SECONDS = 60
 # One sweep (TERM grace, KILL grace, and the scans in between) should not
 # hold the caller longer than this. The limit never cuts a scan short. When
 # it passes during a TERM or KILL scan, that scan finishes and sends SIGKILL
@@ -122,29 +128,37 @@ class Darwin:
 
 
 def profile(directory):
+    # The same rules scode writes into the profile of the run.
     # Generated paths still need escaping: the caller's temp root may contain
     # quotes. Never interpolate raw path text as SBPL syntax.
     escaped = str(directory).replace('\\', '\\\\').replace('"', '\\"')
-    return ('\n; Per-run strict teardown identity (protected existing files)\n'
-            f'(deny file-write* (subpath "{escaped}"))\n'
+    return (f'(deny file-write* (subpath "{escaped}"))\n'
             f'(deny file-read* (literal "{escaped}/deny"))\n'
             f'(allow file-read* (literal "{escaped}/allow"))\n')
 
 
-def prepare(api, directory):
-    for name in ('deny', 'allow'):
-        (directory / name).touch(mode=0o600, exist_ok=False)
+def wait_started(probe):
+    """Whether the probe said that it runs, which is after it entered its sandbox."""
+    ready, _, _ = select.select([probe.stdout], [], [], PROOF_SECONDS)
+    return bool(ready) and probe.stdout.read(1) == b'.'
+
+
+def verify(api, directory):
+    """Prove on a probe process that a run can be identified and signaled."""
     probe = subprocess.Popen(['/usr/bin/sandbox-exec', '-p',
                               '(version 1)(allow default)' + profile(directory),
-                              '/bin/sleep', '10'], close_fds=True,
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                              # It speaks after its last exec: an exec gives
+                              # a process a new generation. It ends with the
+                              # input, so it cannot outlive this program.
+                              '/bin/sh', '-c', 'printf .; read -r _'],
+                             close_fds=True, bufsize=0, stdin=subprocess.PIPE,
+                             # scode ignores TERM while it cleans up.
+                             preexec_fn=lambda: signal.signal(signal.SIGTERM, signal.SIG_DFL),
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     try:
-        deadline = time.monotonic() + 2
-        while time.monotonic() < deadline:
-            if api.fingerprint(probe.pid, directory) == (1, 0):
-                break
-            time.sleep(SCAN_SECONDS)
-        else:
+        if not wait_started(probe):
+            raise RuntimeError('the probe did not start')
+        if api.fingerprint(probe.pid, directory) != (1, 0):
             raise RuntimeError('sandbox_check cannot identify the probe')
         if api.fingerprint(os.getpid(), directory) != (0, 0):
             raise RuntimeError('sandbox_check cannot exclude the parent')
@@ -162,13 +176,14 @@ def prepare(api, directory):
         # ABI self-check pass. This SPI requires a real signal (not signal 0).
         if api.proc.proc_signal_with_audittoken(C.byref(token), signal.SIGTERM) != 0:
             raise RuntimeError('live process generation was rejected')
-        if probe.wait(timeout=2) != -signal.SIGTERM:
+        if probe.wait(timeout=PROOF_SECONDS) != -signal.SIGTERM:
             raise RuntimeError('generation-checked TERM did not stop the probe')
     finally:
         if probe.poll() is None:
             probe.kill()
         probe.wait()
-    print(profile(directory))
+        probe.stdout.close()
+        probe.stdin.close()
 
 
 def cleanup(api, directory):
@@ -255,15 +270,19 @@ def cleanup(api, directory):
 def main():
     try:
         if len(sys.argv) != 3:
-            raise ValueError('expected prepare|cleanup and a marker directory')
+            raise ValueError('expected prove|proved|cleanup and a marker directory')
         mode, raw_directory = sys.argv[1:]
-        if mode not in ('prepare', 'cleanup'):
+        if mode not in ('prove', 'proved', 'cleanup'):
             raise ValueError('unknown teardown operation')
         directory = Path(raw_directory).resolve()
         api = Darwin()
-        if mode == 'prepare':
-            prepare(api, directory)
-        elif mode == 'cleanup':
+        # scode makes the marker files and writes their rules into the profile.
+        # It proves the interface beside the command, so no launch waits and
+        # nothing the command starts can get in the way. A sweep without that
+        # proof makes its own first.
+        if mode != 'proved':
+            verify(api, directory)
+        if mode != 'prove':
             cleanup(api, directory)
     except (OSError, RuntimeError, AttributeError, ValueError, subprocess.TimeoutExpired) as exc:
         print(f'scode: strict descendant teardown unavailable: {exc}; '

@@ -119,7 +119,9 @@ render_private_temp_profile() {
   DARWIN_STRICT_SYSTEM_PATHS=(/usr /bin /sbin /System /Library /dev /private/etc /private/var/db /private/var/run /private/var/select)
   SAFE_DARWIN_TMPDIR="$FHOME/temp"
   SCODE_NO_SANDBOX_JS=""
+  _sc_profile=""
   generate_strict_profile "$FHOME/project" rw off "${ALL_BLOCKED[@]}"
+  printf '%s' "$_sc_profile"
 }
 
 @test "private temp profile loads real launcher functions under system Bash without a sandbox" {

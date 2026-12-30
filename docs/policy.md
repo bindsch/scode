@@ -336,8 +336,9 @@ accepts. A proxy that allows a host allows every use of that host.
 
 Seatbelt has no session lifetime boundary. In strict mode, scode adds a
 unique pair of existing marker files to the profile: one denies reads and
-the other permits reads. Both files and the helper snapshot are protected
-against sandboxed writes. The helper runs outside Seatbelt at exit, before
+the other permits reads. Both files are protected against sandboxed writes.
+scode reads the helper before the command starts and keeps it in memory, so
+the command cannot change it. The helper runs outside Seatbelt at exit, before
 scratch accounting and removal. It enumerates processes and uses
 `sandbox_check` to identify this pair of permissions, regardless of parent,
 process group, `setsid`, or double fork. It sends SIGTERM, rescans during a
@@ -351,8 +352,12 @@ incomplete and that detached descendants may survive. See
 Signals use Darwin audit tokens with PID generations, so PID reuse cannot
 redirect a signal to a different process.
 
-Every launch checks the API against a sandboxed probe and the unsandboxed
-parent, including rejection of a stale PID generation. This requires the
+Before it signals anything, the helper checks the API against a sandboxed
+probe and the unsandboxed parent, including rejection of a stale PID
+generation. The check starts just before the command and runs beside it, so no
+launch waits for it and processes that the command leaves behind cannot slow it
+down. If it fails, it is made once more after the command, and its warning
+appears at the end of the run. This requires the
 installed `lib/scode/strict-teardown.py` and `/usr/bin/python3`. If identity
 or generation-checked signaling is unavailable, scode warns that detached
 descendants may survive. It does not fall back to process names, environment
