@@ -7,6 +7,16 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-30
+
+### Security
+
+- macOS: a directory above an existing blocked path cannot be renamed or removed. Before,
+  a command that could write to the directory above it could rename that
+  directory and read the blocked file under its new name, in default mode for
+  every file below the home directory. Linux was not affected. The login
+  keychain directories had this protection since 0.6.10.
+
 ## [0.8.0] - 2026-12-30
 
 Options, exit codes, the macOS profile, and the bubblewrap arguments are the

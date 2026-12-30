@@ -258,6 +258,10 @@ def main():
         text = result.stdout + b'--- stderr\n' + b''.join(messages) + b'--- exit %d\n' % result.returncode
         if root is old:
             text = text.replace(os.fsencode(old), os.fsencode(new))
+        # New in 0.8.1, last but for the keychain rule. It only adds a deny. The
+        # number of blank lines around it depends on what comes before and after.
+        text = re.sub(rb'\n+; Directories above a blocked path keep their names\n\(deny file-write-unlink\n(  \(literal ".*"\)\n)+\)\n+', b'\n\n', text)
+        text = re.sub(rb'\n+(; Keychain |# Command: |--- stderr\n)', rb'\n\1', text)
         if not platform:
             # 0.7.3 left the teardown rules out when its probe was slow, and
             # passed on two variables that starting python3 on macOS had added.

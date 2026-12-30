@@ -15,7 +15,7 @@
 set -euo pipefail
 
 readonly PROGRAM_NAME="scode"
-readonly PROGRAM_VERSION="0.8.0"
+readonly PROGRAM_VERSION="0.8.1"
 
 # Known harnesses (for shortcut detection). `agy` is Google's Antigravity CLI,
 # which shares the Gemini CLI root. The Cursor Agent's alias `agent` is
@@ -4080,6 +4080,34 @@ emit_macos_final_guards() {
     done
   fi
 }
+
+# A block names paths, and the kernel compares the name a file has at the time
+# it is opened. Renaming a directory above a blocked path would give the files
+# in it another name. So no such directory may be renamed or removed, whatever
+# was allowed: this follows every grant. A block with nothing at its path
+# hides nothing, and its directories stay removable (a build directory).
+emit_macos_rename_guards() {
+  local i rest dir text=""
+  local -a present=()
+  for i in "${!ALL_BLOCKED[@]}"; do
+    [[ -e "${ALL_BLOCKED[$i]}" || -L "${ALL_BLOCKED[$i]}" ]] || continue
+    macos_block_spellings "$i"
+    present+=("${_sc_block_spellings[@]:_sc_spellings_from:_sc_spellings_end - _sc_spellings_from}")
+  done
+  [[ ${present[0]+_} ]] || return 0
+  paths_to_set "${present[@]}"
+  rest="${_sc_above#?}"
+  while [[ -n "${rest:+1}" ]]; do
+    dir="${rest%%$'\n'*}"
+    rest="${rest#*$'\n'}"
+    # "=/" marks a block of the whole file system; "/" cannot be renamed.
+    case "$dir" in /?*) ;; *) continue ;; esac
+    sbpl_escape "$dir" || return 1
+    text+="  (literal \"${_sc_sbpl}\")"$'\n'
+  done
+  [[ -n "${text:+1}" ]] || return 0
+  _sc_profile+=$'\n; Directories above a blocked path keep their names\n(deny file-write-unlink\n'"$text"$')\n'
+}
 # SCODE_COVERAGE_EXCLUDE_END
 
 # These profile-emission functions remain excluded from kcov measurement.
@@ -7643,6 +7671,13 @@ build_macos_profile() {
       warning "strict descendant teardown unavailable: Python/helper missing; detached descendants may survive"
     fi
   fi
+
+  profile_begin
+  if ! emit_macos_rename_guards; then
+    error "cannot write the block rules: a directory above a blocked path cannot be carried in the profile"
+    exit 1
+  fi
+  profile_trim
 
   # Last rule of every macOS profile; see decide_keychain_reach.
   # It is empty when the launch reaches the keychain.

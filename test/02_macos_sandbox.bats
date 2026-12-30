@@ -850,3 +850,53 @@ YAML
   [ "$status" -ne 0 ]
   [[ "$output" != *"SHOULD_NOT_PRINT"* ]]
 }
+
+@test "runtime: a directory above a blocked path cannot be renamed to reopen it" {
+  # Review of 2026-12-30: with a writable home, `mv ~/.config ~/x` gave the
+  # blocked file a name that no rule covered.
+  require_runtime_sandbox
+  [[ "$(uname -s)" == "Darwin" ]] || skip "macOS only"
+  local probe="$TEST_PROJECT/rename-probe.sh" mode
+  mkdir -p "$TEST_PROJECT/a/b" "$TEST_PROJECT/free/sub"
+  printf 'synthetic\n' > "$TEST_PROJECT/a/b/token"
+  ln -s a "$TEST_PROJECT/link"
+  cat > "$probe" <<'SH'
+#!/bin/sh
+cd "$1" || exit 1
+mv a c 2>/dev/null && echo RENAMED-TOP
+mv a/b a/d 2>/dev/null && echo RENAMED-PARENT
+cat a/b/token c/b/token a/d/token 2>/dev/null
+: > a/written && : > a/b/written && echo WRITE-BESIDE-OK
+mv a/written a/moved && mv free/sub free/new && rm -r free && echo OTHER-RENAMES-OK
+echo DONE
+SH
+  chmod +x "$probe"
+  for mode in "--block $TEST_PROJECT/a/b/token" "--block $TEST_PROJECT/link/b/token" \
+      "--strict --block $TEST_PROJECT/a/b/token"; do
+    mkdir -p "$TEST_PROJECT/free/sub"
+    # shellcheck disable=SC2086
+    run "$SCODE" $mode -C "$TEST_PROJECT" -- "$probe" "$TEST_PROJECT"
+    echo "$mode: $output"
+    [[ "$output" == *"DONE"* ]]
+    [[ "$output" != *"RENAMED-"* ]]
+    [[ "$output" != *"synthetic"* ]]
+    [[ "$output" == *"WRITE-BESIDE-OK"* ]]
+    [[ "$output" == *"OTHER-RENAMES-OK"* ]]
+  done
+  [ -f "$TEST_PROJECT/a/b/token" ]
+}
+
+@test "runtime: a block with nothing at its path keeps its directories removable" {
+  # Review of 2026-12-30: the rule above stopped a build from removing its own
+  # directory, and from replacing a regular file that a blocked path ran through.
+  require_runtime_sandbox
+  [[ "$(uname -s)" == "Darwin" ]] || skip "macOS only"
+  mkdir "$TEST_PROJECT/dist"
+  printf 'old\n' > "$TEST_PROJECT/settings"
+  run "$SCODE" --block "$TEST_PROJECT/dist/none" --block "$TEST_PROJECT/settings/none" \
+    --block "$TEST_PROJECT/new/none" -C "$TEST_PROJECT" -- /bin/sh -c \
+    'rm -r dist && printf "new\n" > s2 && mv s2 settings && mkdir new && mv new n2 && rm -r n2 && echo ALL-OK'
+  echo "$output"
+  [[ "$output" == *"ALL-OK"* ]]
+  [ "$(cat "$TEST_PROJECT/settings")" = new ]
+}

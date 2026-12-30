@@ -1,6 +1,6 @@
 # scode
 
-> **Beta software (v0.8.0).** Defaults and compatibility may change.
+> **Beta software (v0.8.1).** Defaults and compatibility may change.
 
 scode runs commands inside an OS sandbox on macOS or Linux. It uses a shared
 policy for coding tools without a daemon or container service.

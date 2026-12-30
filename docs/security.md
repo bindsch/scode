@@ -8,6 +8,7 @@ connections, and open streams are the relevant authority.
 | Protection | When it applies |
 |---|---|
 | Named personal/credential path blocks | Default and strict modes, subject to [path precedence](policy.md#precedence) |
+| No renaming or removing of a directory above an existing blocked path, which would give the files in it a name no rule covers | Every macOS run (0.8.1+); Linux hides the path itself |
 | Deny-default filesystem view | Strict mode, including the untrusted preset; system/runtime exceptions remain |
 | Restrictive-only project config | All modes |
 | Ambient credential scrub | Explicit `--scrub-env`, untrusted preset, or detected Grok defense |
