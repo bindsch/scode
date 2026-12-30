@@ -1,4 +1,9 @@
 #!/bin/bash -p
+# What runs during a launch is written `command`, not $(command). Bash 5 parses
+# the second form when it runs it, and a signal that lands in that parse makes
+# it fail to parse the trap too ("unexpected EOF while looking for matching
+# `)'"): scode then ended with 2 instead of 143. About 1 stop in 100 did.
+# shellcheck disable=SC2006
 #
 # scode - Safe sandbox wrapper for AI coding harnesses
 #
@@ -882,7 +887,7 @@ realpath_var() {
   realpath_known "$1" && return 0
   realpath_in_shell "$1" && return 0
   local resolved
-  resolved="$(exec realpath "$1" 2>/dev/null)" || resolved="$(_realpath "$1")" || return 1
+  resolved=`exec realpath "$1" 2>/dev/null` || resolved="$(_realpath "$1")" || return 1
   realpath_store "$1" "$resolved"
 }
 # Split TEXT at line breaks into _sc_lines. Empty lines are dropped.
@@ -909,7 +914,7 @@ prime_realpaths() {
   [[ ${ask[0]+_} ]] || return 0
   # One failure, or a result that holds a newline, makes the lines ambiguous:
   # nothing is stored then, and each path is resolved on its own.
-  output="$(exec realpath "${ask[@]}" 2>/dev/null)" || return 0
+  output=`exec realpath "${ask[@]}" 2>/dev/null` || return 0
   split_lines "$output"
   lines=(${_sc_lines[@]+"${_sc_lines[@]}"})
   [[ ${#lines[@]} -eq ${#ask[@]} ]] || return 0
@@ -1112,7 +1117,7 @@ read_link_var() {
   for i in ${_sc_link_from[@]+"${!_sc_link_from[@]}"}; do
     if [[ "${_sc_link_from[$i]}" == "$1" ]]; then _sc_link_target="${_sc_link_to[$i]}"; return 0; fi
   done
-  _sc_link_target="$(exec /usr/bin/readlink "$1" 2>/dev/null)" || return 1
+  _sc_link_target=`exec /usr/bin/readlink "$1" 2>/dev/null` || return 1
   _sc_link_from+=("$1")
   _sc_link_to+=("$_sc_link_target")
 }
@@ -1124,7 +1129,7 @@ prime_links() {
     [[ -L "$path" ]] && ask+=("$path")
   done
   [[ ${#ask[@]} -gt 1 ]] || return 0
-  output="$(exec /usr/bin/readlink "${ask[@]}" 2>/dev/null)" || return 0
+  output=`exec /usr/bin/readlink "${ask[@]}" 2>/dev/null` || return 0
   split_lines "$output"
   lines=(${_sc_lines[@]+"${_sc_lines[@]}"})
   # A target that holds a newline makes the lines ambiguous.
@@ -1458,7 +1463,7 @@ prepare_launch_signals() {
   _SCODE_TRAP_BUSY=""
   _SCODE_RUN_DIR=""
   if [[ -z "$dir" ]]; then
-    if ! _SCODE_RUN_DIR="$(exec mktemp -d "${TMPDIR:-/tmp}/scode-run.XXXXXX" 2>/dev/null)"; then
+    if ! _SCODE_RUN_DIR=`exec mktemp -d "${TMPDIR:-/tmp}/scode-run.XXXXXX" 2>/dev/null`; then
       _SCODE_RUN_DIR=""
       printf 'scode: could not create the pending-signal file; a Ctrl-C during launch may be lost\n' >&2 || true
       return 0
@@ -1519,7 +1524,7 @@ run_with_stderr_log() {
   fi
 
   local tmp_dir
-  if ! tmp_dir="$(mktemp -d "/tmp/scode-log.XXXXXX")"; then
+  if ! tmp_dir=`mktemp -d "/tmp/scode-log.XXXXXX"`; then
     error "failed to create temporary log directory"
     exec 9>&-
     return 1
@@ -1588,7 +1593,7 @@ run_with_stderr_log() {
   # supports. A forged marker would end the writer mid-drain and get
   # the truncated log reported as complete.
   local _scode_rand=""
-  _scode_rand="$(od -An -N12 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n' || true)"
+  _scode_rand=`od -An -N12 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n' || true`
   [[ -n "$_scode_rand" ]] || _scode_rand="${RANDOM}${RANDOM}${RANDOM}${RANDOM}"
   local _scode_sentinel="scode-log-complete run $$-${_scode_rand}"
   # This replaces the read-write descriptor above with a write-only one,
@@ -1762,7 +1767,7 @@ run_with_stderr_log() {
       _drained=1
       break
     fi
-    _tee_state="$(ps -o stat= -p "${tee_pid}" 2>/dev/null | tr -d '[:space:]')"
+    _tee_state=`ps -o stat= -p "${tee_pid}" 2>/dev/null | tr -d '[:space:]'`
     if [[ -z "$_tee_state" || "$_tee_state" == Z* ]]; then
       break
     fi
@@ -1783,7 +1788,7 @@ run_with_stderr_log() {
   if [[ "$_drained" -eq 1 ]]; then
     _poll=0
     while (( _poll < 40 )); do
-      _tee_state="$(ps -o stat= -p "${tee_pid}" 2>/dev/null | tr -d '[:space:]')"
+      _tee_state=`ps -o stat= -p "${tee_pid}" 2>/dev/null | tr -d '[:space:]'`
       if [[ -z "$_tee_state" || "$_tee_state" == Z* ]]; then
         break
       fi
@@ -1791,14 +1796,14 @@ run_with_stderr_log() {
       _poll=$((_poll + 1))
     done
   fi
-  _tee_state="$(ps -o stat= -p "${tee_pid}" 2>/dev/null | tr -d '[:space:]')"
+  _tee_state=`ps -o stat= -p "${tee_pid}" 2>/dev/null | tr -d '[:space:]'`
   if [[ -n "$_tee_state" && "$_tee_state" != Z* ]]; then
     tee_signaled=1
     kill -TERM "${tee_pid}" 2>/dev/null || true
     # A stopped writer (an outside SIGSTOP) holds the TERM until it is
     # continued, and the wait below would block on it forever; a nudge
     # lets the TERM land. Harmless for a running writer.
-    _tee_state="$(ps -o stat= -p "${tee_pid}" 2>/dev/null | tr -d '[:space:]')"
+    _tee_state=`ps -o stat= -p "${tee_pid}" 2>/dev/null | tr -d '[:space:]'`
     if [[ "$_tee_state" == T* ]]; then
       kill -CONT "${tee_pid}" 2>/dev/null || true
     fi
@@ -1822,7 +1827,7 @@ run_with_stderr_log() {
   # already failed with EPIPE and exited on its own; this only catches
   # the stragglers.
   if [[ -n "${_sentinel_pid}" ]]; then
-    _sent_state="$(ps -o stat= -p "${_sentinel_pid}" 2>/dev/null | tr -d '[:space:]')"
+    _sent_state=`ps -o stat= -p "${_sentinel_pid}" 2>/dev/null | tr -d '[:space:]'`
     if [[ -n "$_sent_state" && "$_sent_state" != Z* ]]; then
       kill -TERM "${_sentinel_pid}" 2>/dev/null || true
     fi
@@ -2007,6 +2012,8 @@ run_sandbox_engine_with_closed_fds() {
     fd=${fd_path##*/}
     case "$fd" in 0|1|2) continue ;; esac
     [[ "$fd" =~ ^[0-9]+$ ]] || continue
+    # Without its descriptor a trace would go to the command's stderr.
+    [[ "$fd" != "${BASH_XTRACEFD:-}" ]] || set +x
     eval "exec ${fd}>&-"
   done
   # Bash started this chain from an asynchronous command, and with job
@@ -3218,16 +3225,16 @@ write_log_header_json() {
   shift
   local timestamp command_str command_legacy cwd_str log_dir tmp_log
 
-  timestamp="$(date '+%Y-%m-%dT%H:%M:%S%z')"
+  timestamp=`date '+%Y-%m-%dT%H:%M:%S%z'`
   json_escape "${REQUESTED_COMMAND[*]}"
   command_str="$_sc_json_escaped"
-  command_legacy="$(legacy_log_escape "${REQUESTED_COMMAND[*]}")"
+  command_legacy=`legacy_log_escape "${REQUESTED_COMMAND[*]}"`
   json_escape "${PROJECT_DIR}"
   cwd_str="$_sc_json_escaped"
 
   parent_path_var "$log_file"
   log_dir="$_sc_parent_path"
-  if ! tmp_log="$(umask 077; mktemp "${log_dir}/.scode-log.XXXXXX")"; then
+  if ! tmp_log=`umask 077; mktemp "${log_dir}/.scode-log.XXXXXX"`; then
     error "failed to create log file in: ${log_dir}"
     return 1
   fi
@@ -5902,13 +5909,13 @@ if [[ "$PLATFORM" == "darwin" ]]; then
     [[ "$_tmp_candidate" == /* ]] || _tmp_candidate="${PWD}/${_tmp_candidate}"
     realpath_var "$_tmp_candidate"
     if [[ "$_sc_realpath" == /private/var/folders/*/T && -d "$_sc_realpath" ]] && \
-        [[ "$(stat_fields '%u %a' '%u %Lp' "$_sc_realpath")" == "$UID 700" ]]; then
+        [[ `stat_fields '%u %a' '%u %Lp' "$_sc_realpath"` == "$UID 700" ]]; then
       _tmp_root="$_sc_realpath"
     fi
   fi
   if [[ "$DRY_RUN" -eq 1 ]]; then
     SAFE_DARWIN_TMPDIR="${_tmp_root%/}/scode.${UID}.dry-run"
-  elif SCODE_DARWIN_TMPDIR="$(exec mktemp -d "${_tmp_root%/}/scode.${UID}.XXXXXX")"; then
+  elif SCODE_DARWIN_TMPDIR=`exec mktemp -d "${_tmp_root%/}/scode.${UID}.XXXXXX"`; then
     # mktemp makes the directory with mode 0700 less the umask.
     if [[ ! -r "$SCODE_DARWIN_TMPDIR" || ! -w "$SCODE_DARWIN_TMPDIR" || ! -x "$SCODE_DARWIN_TMPDIR" ]]; then
       chmod 700 "$SCODE_DARWIN_TMPDIR"
@@ -6015,7 +6022,7 @@ if [[ -f "${PROJECT_CONFIG_FILE}" ]]; then
     exit 1
   fi
   # Two lines, "<inode> <owner> <links> <size>": the path, then the descriptor.
-  _project_cfg_stat="$(stat_fields '%i %u %h %s' '%i %u %l %z' "$PROJECT_CONFIG_FILE" /dev/fd/8)" || _project_cfg_stat=""
+  _project_cfg_stat=`stat_fields '%i %u %h %s' '%i %u %l %z' "$PROJECT_CONFIG_FILE" /dev/fd/8` || _project_cfg_stat=""
   _project_cfg_fd_stat="${_project_cfg_stat#*$'\n'}"
   realpath_var "$PROJECT_CONFIG_FILE"
   if [[ "$_project_cfg_stat" != *$'\n'* || "${_project_cfg_stat%% *}" != "${_project_cfg_fd_stat%% *}" || \
@@ -6714,7 +6721,7 @@ login_keychain_directories() {
     read_prefs="$prefs"
     [[ -r "$prefs" ]] || return 1
     # A file that cannot be parsed is one Security.framework ignores.
-    records="$(exec "$DARWIN_PLIST_READER" -c "Print" "$prefs" 2>/dev/null)" || continue
+    records=`exec "$DARWIN_PLIST_READER" -c "Print" "$prefs" 2>/dev/null` || continue
     for key in DefaultKeychain LoginKeychain DLDBSearchList; do
       [[ "$records" == *"$key"* ]] || continue
       # Only an array records keychains. Every element is read, however
@@ -7424,7 +7431,7 @@ if [[ -n "${SCODE_LIB_DIR}" && -f "${SCODE_LIB_DIR}/no-sandbox.js" ]]; then
   if [[ "${SCODE_NO_SANDBOX_JS}" == *" "* ]]; then
     # Use /tmp explicitly (not TMPDIR) so the path itself stays space-free.
     # The private unpredictable directory prevents link-name races.
-    if SCODE_NO_SANDBOX_TMPDIR="$(mktemp -d "/tmp/scode-no-sandbox.${UID}.XXXXXX")"; then
+    if SCODE_NO_SANDBOX_TMPDIR=`mktemp -d "/tmp/scode-no-sandbox.${UID}.XXXXXX"`; then
       chmod 700 "${SCODE_NO_SANDBOX_TMPDIR}"
       SCODE_NO_SANDBOX_LINK="${SCODE_NO_SANDBOX_TMPDIR}/preload.js"
       # Check the alias location before creating the link: resolving it after
@@ -7610,7 +7617,7 @@ build_macos_profile() {
       # The helper was read before the command could change it. This copy
       # proves beside the command that the kernel can identify this run's
       # processes, and sweeps after it.
-      SCODE_TEARDOWN_DIR="$(exec mktemp -d "${_tmp_root%/}/scode.teardown.XXXXXXXX")"
+      SCODE_TEARDOWN_DIR=`exec mktemp -d "${_tmp_root%/}/scode.teardown.XXXXXXXX"`
       : > "$SCODE_TEARDOWN_DIR/deny"
       : > "$SCODE_TEARDOWN_DIR/allow"
       sbpl_escape "$SCODE_TEARDOWN_DIR"

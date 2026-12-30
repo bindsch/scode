@@ -205,6 +205,23 @@ stop_watch_process() {
   [ -f "$log_file" ]
 }
 
+@test "launch: no command substitution that Bash parses while a stop can arrive" {
+  # A stop in that parse ended scode with 2 instead of 143, about once in 100
+  # (CI, 2026-12-30). Too rare for a test of the signal itself.
+  run grep -nE '="?\$\((exec |mktemp |umask 077; mktemp|od -An|stat_fields |ps -o stat|legacy_log_escape )' "$SCODE_SOURCE"
+  echo "$output"
+  [ "$status" -eq 1 ]
+}
+
+@test "launch: a trace on its own descriptor does not reach the command's stderr" {
+  require_any_runtime_sandbox
+  /bin/bash -c '((BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] > 0)))' || skip "Bash 4.1 sends a trace to its own descriptor"
+  local text=$'first\nTRACED-TEXT'
+  BASH_XTRACEFD=9 run /bin/bash -xp "$SCODE_SOURCE" -C "$TEST_PROJECT" -- /usr/bin/true "$text" 9>"$TEST_PROJECT/trace"
+  [ "$status" -eq 0 ]
+  [[ "$output" != *"TRACED-TEXT"* ]]
+}
+
 @test "runtime: TERM before the launch leaves no log writer behind" {
   [[ -z "${SCODE_COVERAGE_TARGET:-}" ]] || skip "kcov owns the traced process and intercepts signals"
   require_any_runtime_sandbox

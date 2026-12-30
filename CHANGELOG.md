@@ -52,6 +52,8 @@ same as in 0.7.3. They were compared byte for byte over about 800 fixed and
   profile, and the check runs beside the command and waits until its probe
   says that it runs.
 - A teardown helper that cannot be read is reported like a missing one.
+- On Linux about one stop in 100 during a launch ended scode with exit 2 and
+  "trap: line 2: unexpected EOF" instead of 143, 130, or 129.
 - The macOS strict teardown no longer passes the caller's `DEVELOPER_DIR` to
   `/usr/bin/python3`, which runs code from the directory it names.
 
