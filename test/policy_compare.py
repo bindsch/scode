@@ -260,6 +260,9 @@ def main():
             text = text.replace(os.fsencode(old), os.fsencode(new))
         # New in 0.8.1, last but for the keychain rule. It only adds a deny.
         text = re.sub(rb'; Directories above a blocked path keep their names\n\(deny file-write-unlink\n(  \(literal ".*"\)\n)+\)\n', b'', text)
+        # New in 0.8.2. They hide a block that appears before bubblewrap mounts.
+        text = re.sub(rb' --ro-bind-try (?:\\.|\S)*/\.\./(?:proc/tty/ldisc|dev/null) (?:\\.|\S)+', b'', text)
+        text = re.sub(rb'arg:--ro-bind-try\narg:.*/\.\./(?:proc/tty/ldisc|dev/null)\narg:.*\n', b'', text)
         if not platform:
             # 0.7.3 left the teardown rules out when its probe was slow, and
             # passed on two variables that starting python3 on macOS had added.

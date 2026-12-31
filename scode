@@ -15,7 +15,7 @@
 set -euo pipefail
 
 readonly PROGRAM_NAME="scode"
-readonly PROGRAM_VERSION="0.8.1"
+readonly PROGRAM_VERSION="0.8.2"
 
 # Known harnesses (for shortcut detection). `agy` is Google's Antigravity CLI,
 # which shares the Gemini CLI root. The Cursor Agent's alias `agent` is
@@ -4684,12 +4684,18 @@ block_mount_path() {
 # sandbox. For a plain missing path whose parent exists (the only kind the
 # enforceability check lets through) that is the path itself; a dangling link
 # into a removed tree (~/.npmrc -> ~/gone/npmrc) masks ~/gone.
+# Whether the path exists is asked before its type: another launch can create
+# the directory between the two tests. A path seen as missing gets a tmpfs,
+# which also fits the new directory. In the other order the new directory was
+# taken for a file, and bwrap refused to start.
 append_bwrap_mask() {
   local path="$1"
-  if [[ -d "$path" ]]; then
-    BWRAP_ARGS+=(--tmpfs "$path")
-  elif [[ -e "$path" ]]; then
-    BWRAP_ARGS+=(--ro-bind /dev/null "$path")
+  if [[ -e "$path" ]]; then
+    if [[ -d "$path" ]]; then
+      BWRAP_ARGS+=(--tmpfs "$path")
+    else
+      BWRAP_ARGS+=(--ro-bind /dev/null "$path")
+    fi
   else
     parent_path_var "$path"
     while [[ "$path" != "/" && ! -e "$_sc_parent_path" ]]; do
@@ -4699,6 +4705,46 @@ append_bwrap_mask() {
     [[ "$path" != "/" && -d "$_sc_parent_path" ]] && BWRAP_ARGS+=(--tmpfs "$path")
   fi
   return 0
+}
+
+# Blocks that got no mask because they do not exist: canonical paths. bwrap
+# would have to create a mount point for a mask, and the parent is missing or
+# is mounted read-only.
+_sc_absent_blocks=()
+
+# Mask the absent blocks that exist by the time bwrap mounts. Another process
+# can create one after the tests above. bwrap skips a --ro-bind-try whose
+# source does not exist, and the source here leads through the blocked path:
+# PATH/../..(up to the root)/proc/tty/ldisc exists only when PATH is a
+# directory. The kernel keeps /proc/tty/ldisc as an empty directory. When PATH
+# has become a file, bwrap refuses to start. When it has become a link to a
+# directory, the number of steps to the root is another one; the second source
+# has 32, and bwrap covers the target or refuses to start. A link to a directory
+# more than 32 levels deep is not covered. These are the last mounts over the
+# blocks, so nothing reopens them.
+append_bwrap_absent_masks() {
+  local path at up step=/.. empty=proc/tty/ldisc seen=$'\n'
+  local far=/../../../../../../../../../../../../../../../../../../../../../../../../../../../../../../../..
+  # A kernel without that directory: a block that appears stops the launch. A
+  # host without /proc only previews the arguments (macOS, for Linux).
+  [[ -d "/$empty" || ! -d /proc/self ]] || empty=dev/null
+  for path in ${_sc_absent_blocks[@]+"${_sc_absent_blocks[@]}"}; do
+    case "$seen" in *$'\n'"$path"$'\n'*) continue ;; esac
+    seen+="${path}"$'\n'
+    if [[ -e "$path" ]]; then
+      append_bwrap_mask "$path"
+      continue
+    fi
+    # One step up for each slash of the canonical path.
+    up="${path//[!\/]/}"
+    up="${up//\//$step}"
+    at="${path%/*}"
+    while [[ -n "$at" && ! -e "$at" ]]; do at="${at%/*}"; done
+    # bwrap would refuse to start on a source below a file or below a directory
+    # without search permission. Such a block stays without a mask.
+    [[ -d "${at:-/}" && -x "${at:-/}" ]] || continue
+    BWRAP_ARGS+=(--ro-bind-try "${path}${up}/${empty}" "$path" --ro-bind-try "${path}${far}/${empty}" "$path")
+  done
 }
 
 # Mask every installed privilege tool at its canonical path. A missing tool or
@@ -4786,10 +4832,14 @@ strict_block_in_bound_tree() {
   done
   # Missing targets outside writable grants are already inaccessible on
   # these read-only mounts; bwrap cannot create mask mount points there.
-  if [[ -e "$path" ]]; then
+  # Another process can still create the target of a custom block.
+  if [[ -e "$path" || "$builtin" -eq 0 ]]; then
     for tree in "${LINUX_SYSTEM_PATHS[@]}"; do
       [[ -d "$tree" ]] || continue
-      is_same_or_descendant_path "$path" "$tree" && return 0
+      is_same_or_descendant_path "$path" "$tree" || continue
+      [[ -e "$path" ]] && return 0
+      _sc_absent_blocks+=("$path")
+      return 1
     done
   fi
   return 1
@@ -4868,9 +4918,11 @@ append_bwrap_final_policy() {
     # A missing target inside a read-only project is already inaccessible
     # and cannot be created. bwrap cannot create its mask's mount point on
     # that read-only bind either. Compare the target, including dangling links.
+    # Another process can still create it on the host.
     if [[ "$fs_mode" == "ro" ]] && block_mount_path "$i" && \
        [[ ! -e "$BWRAP_MOUNT_PATH" ]] && \
        is_descendant_path "$BWRAP_MOUNT_PATH" "$project_dir"; then
+      _sc_absent_blocks+=("$BWRAP_MOUNT_PATH")
       continue
     fi
     block_mount_path "$i" || continue
@@ -4920,7 +4972,8 @@ append_bwrap_final_policy() {
 
 # Read-only grants cap overlapping writable grants. Restore child exceptions
 # in parent-first order, masking nested blocks after each bind. Missing blocks
-# cannot be created on a read-only bind, so need no mount point there.
+# cannot be created on a read-only bind; append_bwrap_absent_masks covers one
+# that another process creates.
 append_bwrap_readonly_policy() {
   local project_dir="$1" path root bdir i project_blocked=0
   local -a grants=()
@@ -4930,7 +4983,12 @@ append_bwrap_readonly_policy() {
   # the pass over the blocks below.
   local -a masks=()
   for i in "${!ALL_BLOCKED[@]}"; do
-    block_mount_path "$i" && [[ -e "$BWRAP_MOUNT_PATH" ]] && masks+=("$BWRAP_MOUNT_PATH")
+    block_mount_path "$i" || continue
+    if [[ -e "$BWRAP_MOUNT_PATH" ]]; then
+      masks+=("$BWRAP_MOUNT_PATH")
+    elif path_is_under allowed_ro "$BWRAP_MOUNT_PATH" strict; then
+      _sc_absent_blocks+=("$BWRAP_MOUNT_PATH")
+    fi
   done
   paths_to_set ${masks[@]+"${masks[@]}"}
   local above="$_sc_above"
@@ -7276,6 +7334,7 @@ if [[ "$PLATFORM" == "linux" ]]; then
           ;;
         *)
           _unavailable_default_blocks=$((_unavailable_default_blocks + 1))
+          block_mount_path "$_blocked_i" && _sc_absent_blocks+=("$BWRAP_MOUNT_PATH")
           continue
           ;;
       esac
@@ -7781,6 +7840,8 @@ elif [[ "$PLATFORM" == "linux" ]]; then
     done
     fi
   fi
+
+  append_bwrap_absent_masks
 
   # Later binds must not reopen the privilege-command masks.
   append_bwrap_privilege_masks

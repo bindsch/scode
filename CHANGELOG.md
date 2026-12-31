@@ -7,6 +7,25 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.8.2] - 2027-01-01
+
+### Security
+
+- Linux: a blocked path that another process creates while a launch is being
+  prepared is hidden in the sandbox. Before, a default block whose parent
+  directory did not exist got no mask, so a login written at that moment could
+  be read by the command. The same held for a missing block inside a read-only
+  project or a read-only grant. bubblewrap now decides this when it mounts;
+  `--dry-run` shows two `--ro-bind-try` arguments for each such block. A block
+  that is created after the command has started is still not covered;
+  `docs/policy.md` lists the other two cases.
+
+### Fixed
+
+- Linux: launches that start together in a new home directory no longer fail
+  with `bwrap: Destination is not a file`. A launch could take a directory that
+  another launch had just created for a file.
+
 ## [0.8.1] - 2026-12-30
 
 ### Security

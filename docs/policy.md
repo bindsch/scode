@@ -196,8 +196,17 @@ ancestor grant restorations and precede the final Linux masks, so `--ro`
 cannot reopen a blocked child or be hidden by a writable ancestor in either
 mode. Only child exceptions that cannot cover the project are restored after
 these masks. macOS applies its final project write denial after all restores.
-Missing targets on read-only mounts need no mask: they are absent and cannot
-be created there.
+Missing targets on read-only mounts cannot be created from inside the sandbox.
+
+On Linux a block that does not exist gets no fixed mask when its parent
+directory is missing or is mounted read-only. Another process can create it
+before bubblewrap mounts. For each such block scode adds two `--ro-bind-try`
+arguments whose sources lead through the blocked path, so bubblewrap itself
+decides at the mount: a new directory is covered with an empty one, a new file stops the
+launch, and a path that is still missing is skipped. Three cases stay visible:
+a block of this kind that another process creates after the command has
+started, one below a directory that has no search permission, and one that
+becomes a link to a directory more than 32 levels deep.
 
 The command executable and scode's injected Node preload have exact-file
 exceptions after built-in blocks on both platforms. The preload is granted

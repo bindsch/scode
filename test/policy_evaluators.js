@@ -46,17 +46,22 @@ function seatbelt(rules, query, operation) {
   return allowed;
 }
 
-// Fixture paths contain no shell metacharacters. Fail instead of silently
-// interpreting an escaped argv incorrectly if that invariant changes.
+// Paths contain no shell metacharacter but a space ("Bitwarden CLI"). Fail
+// instead of silently interpreting an escaped argv incorrectly if that changes.
 function parseMounts(text) {
   const line = text.split('\n').find(value => value.startsWith('bwrap '));
-  if (!line || /[\\'"]/.test(line)) throw Error('Unexpected dry-run bwrap rendering');
-  const words = line.split(/\s+/);
+  if (!line || /\\[^ ]|['"]/.test(line)) throw Error('Unexpected dry-run bwrap rendering');
+  const words = line.match(/(?:\\ |\S)+/g).map(word => word.replace(/\\ /g, ' '));
   const mounts = [];
   for (let i = 0; i < words.length; i++) {
     const flag = words[i];
     if (['--bind', '--ro-bind', '--dev-bind'].includes(flag)) {
       mounts.push({ source: words[++i], target: words[++i], ro: flag === '--ro-bind' });
+    } else if (flag === '--ro-bind-try') {
+      // The mask of a block that is missing; its source leads through the block.
+      const source = words[++i];
+      if (!source.startsWith(`${words[++i]}/../`)) throw Error('Unexpected --ro-bind-try source');
+      mounts.push({ source: null, target: words[i], ro: true });
     } else if (['--tmpfs', '--proc', '--dev'].includes(flag)) {
       mounts.push({ source: null, target: words[++i], ro: false });
     } else if (flag === '--') break;
