@@ -84,22 +84,33 @@ race() {
 @test "start race: a blocked path that changes its type before the mount stops the launch" {
   setup_race
   local case change file
-  mkdir "$RHOME/.aws" "$RHOME/deep" "$RHOME/deep/a" "$RHOME/deep/a/b" "$RHOME/deep/a/b/c"
+  mkdir "$RHOME/.aws"
   echo x > "$RHOME/.npmrc"
   for case in \
     'echo SECRET > .netrc|.netrc' \
     'rmdir .aws; echo SECRET > .aws|.aws' \
     'rm .npmrc; mkdir .npmrc; echo SECRET > .npmrc/key|.npmrc/key' \
-    'mkdir -p .config/rclone; echo SECRET > .config/rclone/rclone.conf|.config/rclone/rclone.conf' \
-    'echo SECRET > deep/a/b/c/key; ln -s "$HOME/deep/a/b/c" .config/gh|.config/gh/key'; do
+    'mkdir -p .config/rclone; echo SECRET > .config/rclone/rclone.conf|.config/rclone/rclone.conf'; do
     change="${case%|*}" file="${case##*|}"
-    [[ "$file" != .config/gh/key ]] || rm -rf "$RHOME/.config"
-    [[ "$file" != .config/gh/key ]] || change="mkdir .config; $change"
     race "$change" "$file"
     [ "$status" -ne 0 ]
     [[ "$output" == *"bwrap: "* && "$output" != *started* ]]
     rm -rf "${RHOME:?}/${file%/key}"
   done
+}
+
+# bubblewrap 0.12 refuses to mount on such a link; 0.9 follows it and covers
+# the directory. The command can read the content in neither case.
+@test "start race: a blocked path that becomes a link to a directory is not readable" {
+  setup_race
+  mkdir -p "$RHOME/deep/a/b/c"
+  race 'mkdir .config; echo SECRET > deep/a/b/c/key; ln -s "$HOME/deep/a/b/c" .config/gh' .config/gh/key
+  if [[ "$output" == *started* ]]; then
+    [[ "$output" == *"No such file or directory"* ]]
+  else
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"bwrap: "* ]]
+  fi
 }
 
 @test "start race: directories that cannot be searched do not stop a launch" {

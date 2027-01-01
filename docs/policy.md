@@ -202,7 +202,8 @@ On Linux a block that does not exist gets no fixed mask when its parent
 directory is missing or is mounted read-only. Another process can create it
 before bubblewrap mounts. For each such block scode adds two `--ro-bind-try`
 arguments whose sources lead through the blocked path, so bubblewrap itself
-decides at the mount: a new directory is covered with an empty one, a new file stops the
+decides at the mount: a new directory is covered with an empty one (on a kernel
+without `/proc/tty/ldisc` it stops the launch), a new file stops the
 launch, and a path that is still missing is skipped. Three cases stay visible:
 a block of this kind that another process creates after the command has
 started, one below a directory that has no search permission, and one that

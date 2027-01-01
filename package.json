@@ -15,7 +15,7 @@
     "fast-check": "^4.9.0"
   },
   "overrides": {
-    "glob": "^14.0.4",
-    "minimatch": "^11.0.25"
+    "glob": "^15.0.20",
+    "minimatch": "^11.0.31"
   }
 }
